@@ -44,6 +44,14 @@ Choose a download from **Releases** on GitHub.
 
 On first launch, select an empty folder for your books or open an existing library.
 
+## Updates
+
+Starting with v1.0.3, the Library header shows your version. HoverLibrary checks GitHub for a stable release in the background each time it starts. Select **Check for updates** to check again at any time. The request includes no book or library data.
+
+Select **Update and restart** to download and verify the signed portable package. Both editions replace only the running executable in its current folder and reopen the library. Windows may request administrator approval for a protected folder. No installer is needed for these updates.
+
+For v1.0.2 and earlier, close HoverLibrary and upgrade manually once using the installer or the portable ZIP.
+
 ## Build from source
 
 Install Rust stable (MSVC), Visual Studio C++ Build Tools and the Windows SDK. Run these commands from the project root.

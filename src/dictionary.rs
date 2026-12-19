@@ -10,20 +10,6 @@ use std::{
 
 static WORDS: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("precache.json")).unwrap());
-static CLIENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .https_only(true)
-        .timeout_global(Some(Duration::from_secs(8)))
-        .build()
-        .into()
-});
 
 pub static CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
 type Reply = Arc<OnceLock<Arc<Value>>>;
@@ -272,7 +258,7 @@ impl Dictionary {
                                     "text/html,application/xhtml+xml",
                                 )
                             };
-                            let mut res = CLIENT.get(format!("{base}{key}"))
+                            let mut res = crate::CLIENT.get(format!("{base}{key}"))
                             .header("Accept", accept)
                             .header("Accept-Language", "en-US,en;q=0.9")
                             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")

@@ -32,10 +32,30 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            packaging
+            src
       - uses: actions/download-artifact@v4
         with:
           name: windows-x64
+          path: dist
+      - name: Sign and verify both packages
+        env:
+          SIGNING_KEY: ${{ secrets.HOVERLIBRARY_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -eu
+          : "${SIGNING_KEY:?Configure HOVERLIBRARY_SIGNING_KEY before publishing}"
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          pwsh -NoProfile -File ./packaging/sign.ps1 -KeyFile "$key"
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" HoverLibrary-Setup.exe HoverLibrary-Portable.zip --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/HoverLibrary-Setup.exe dist/HoverLibrary-Portable.zip dist/HoverLibrary-Setup.exe.sig dist/HoverLibrary-Portable.zip.sig --verify-tag --generate-notes

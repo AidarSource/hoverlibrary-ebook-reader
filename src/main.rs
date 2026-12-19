@@ -5,21 +5,25 @@ mod library;
 mod reader;
 #[cfg(test)]
 mod tests;
+mod update;
 use eframe::egui::{text::LayoutJob, *};
 use library::{Change, Library};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use reader::{Appearance, Reader, THEMES};
+use semver::Version;
 use std::{
     collections::HashMap,
     env, fs,
     path::PathBuf,
     ptr,
     sync::{
-        OnceLock,
+        LazyLock, OnceLock,
         atomic::{AtomicI32, Ordering::Relaxed},
+        mpsc,
     },
     time::{Duration, Instant},
 };
+use update::UpdateCheck;
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -35,6 +39,21 @@ use windows_sys::{
 };
 
 const APP_NAME: &str = "HoverLibrary";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+static CLIENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .https_only(true)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .into()
+});
 const BROWN: Color32 = Color32::from_rgb(62, 47, 36);
 const WARM: Color32 = Color32::from_rgb(227, 215, 193);
 const CREAM: Color32 = Color32::from_rgb(248, 238, 219);
@@ -205,6 +224,10 @@ impl Entrance {
 struct App {
     launch: f32,
     garden: Option<Garden>,
+    updates: Option<UpdateCheck>,
+    checking: Option<(mpsc::Receiver<UpdateCheck>, bool)>,
+    update_notice: Option<(&'static str, Instant)>,
+    installing: Option<mpsc::Receiver<anyhow::Result<()>>>,
     home: PathBuf,
     lib: Option<Library>,
     reader: Option<Reader>,
@@ -253,6 +276,10 @@ impl App {
         Self {
             launch: 0.,
             garden: None,
+            updates: None,
+            checking: None,
+            update_notice: None,
+            installing: None,
             home,
             lib,
             reader: None,
@@ -293,6 +320,48 @@ impl App {
     }
 }
 fn main() {
+    let mut args = env::args_os().skip(1);
+    let action = args.next();
+    if action.as_deref() == Some("--apply-release".as_ref()) {
+        let version = args.next().and_then(|s| Version::parse(s.to_str()?).ok());
+        let token = args.next().and_then(|s| s.to_str()?.parse::<u64>().ok());
+        let result = version
+            .zip(token)
+            .is_some_and(|(v, token)| UpdateCheck::install(&v, Some(token)).is_ok());
+        std::process::exit(i32::from(!result));
+    }
+    if action.as_deref() == Some("--after-update".as_ref()) {
+        use sha2::{Digest, Sha256};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        let Some(pid) = args.next().and_then(|s| s.to_str()?.parse::<u32>().ok()) else {
+            return;
+        };
+        unsafe {
+            let parent = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !parent.is_null() {
+                let status = WaitForSingleObject(parent, 30000);
+                CloseHandle(parent);
+                if status != WAIT_OBJECT_0 {
+                    return;
+                }
+            }
+        }
+        if let Some(hash) = args.next().and_then(|s| s.into_string().ok())
+            && hash.len() == 64
+            && hash.bytes().all(|c| c.is_ascii_hexdigit())
+            && let Ok(exe) = env::current_exe()
+        {
+            let old = exe.with_file_name(format!(".hoverlibrary-{hash}.old"));
+            if fs::symlink_metadata(&old).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024)
+                && let Ok(bytes) = fs::read(&old)
+                && format!("{:x}", Sha256::digest(bytes)) == hash
+            {
+                let _ = fs::remove_file(old);
+            }
+        }
+    }
     let lock = unsafe {
         let mut lock = ptr::null_mut();
         for _ in 0..40 {
@@ -323,7 +392,7 @@ fn main() {
         lock
     };
     #[cfg(feature = "isolated")]
-    let home = PathBuf::from(env::args_os().nth(1).expect("Temporary home required"));
+    let home = PathBuf::from(env::args_os().last().expect("Temporary home required"));
     #[cfg(not(feature = "isolated"))]
     let home = PathBuf::from(env::var_os("APPDATA").expect("APPDATA unavailable")).join(APP_NAME);
     let mut error = String::new();
@@ -674,7 +743,32 @@ impl eframe::App for App {
             SystemParametersInfoW(0x1042, 0, ptr::addr_of_mut!(animations).cast(), 0);
         }
         let animate = animations != 0;
-        let active = self.error.is_empty() && matches!(self.dialog, Dialog::None);
+        if let Some(rx) = &self.installing {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.installing = None;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+                result => {
+                    self.installing = None;
+                    let reason = match result {
+                        Ok(Err(error)) => error.to_string(),
+                        _ => "The update was interrupted.".to_owned(),
+                    };
+                    self.error = format!("Couldn’t update HoverLibrary\n{reason}");
+                }
+            }
+        }
+        let active = self.error.is_empty()
+            && matches!(self.dialog, Dialog::None)
+            && self.installing.is_none();
         let screen = ctx.screen_rect();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -921,7 +1015,29 @@ impl eframe::App for App {
         } else {
             WARM
         };
+        if let Some((rx, manual)) = &self.checking {
+            let result = rx.try_recv();
+            if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
+                let check = result.unwrap_or_else(|_| UpdateCheck {
+                    available: self.updates.as_ref().and_then(|u| u.available.clone()),
+                    failed: true,
+                });
+                if *manual {
+                    let label = if check.failed {
+                        "Couldn’t check"
+                    } else if check.available.is_some() {
+                        "Update available"
+                    } else {
+                        "Up to date"
+                    };
+                    self.update_notice = Some((label, Instant::now() + Duration::from_secs(4)));
+                }
+                self.updates = Some(check);
+                self.checking = None;
+            }
+        }
         let mut layer = LayerId::background();
+        let mut manual = false;
         let mut first_page = false;
         CentralPanel::default()
             .frame(Frame::NONE.fill(fill))
@@ -1641,8 +1757,10 @@ impl eframe::App for App {
                             .collect()
                     });
                 }
+                let narrow = screen.width() < 1080.;
+                let header = if narrow { 138. } else { 96. };
                 let drag = ui.interact(
-                    Rect::from_min_size(screen.min, vec2(screen.width(), 96.)),
+                    Rect::from_min_size(screen.min, vec2(screen.width(), header)),
                     Id::new("caption-bar"),
                     Sense::click_and_drag(),
                 );
@@ -1747,7 +1865,32 @@ impl eframe::App for App {
                         }
                     }
                 }
+                let now = Instant::now();
+                let available = self.updates.as_ref().and_then(|u| u.available.as_ref());
+                let installing = self.installing.is_some();
+                let check_label = if self.checking.as_ref().is_some_and(|(_, manual)| *manual) {
+                    "Checking…"
+                } else if let Some((label, until)) = self.update_notice && until > now {
+                    ctx.request_repaint_after(until - now);
+                    label
+                } else {
+                    "Check for updates"
+                };
+                let right = if narrow { screen.right() - 40. } else { screen.right() - 340. };
+                let y = screen.top() + if narrow { 107. } else { 61. };
+                let check = Rect::from_center_size(pos2(right - 88., y), vec2(176., 34.));
+                let update = Rect::from_center_size(pos2(check.left() - 102., y), vec2(176., 42.));
+                ui.painter().text(
+                    pos2(if available.is_some() { update.left() - 18. } else { check.left() - 12. }, y),
+                    Align2::RIGHT_CENTER,
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    FontId::new(13., FontFamily::Name("Medium".into())),
+                    dust,
+                );
+
                 for (name, place) in [
+                    ("check", check),
+                    ("update", update),
                     (
                         "folder",
                         Rect::from_min_size(
@@ -1763,12 +1906,19 @@ impl eframe::App for App {
                         ),
                     ),
                 ] {
+                    if name == "update" && available.is_none() {
+                        continue;
+                    }
                     let response = ui.interact(place, Id::new(name), Sense::click());
                     let response = if name == "folder" {
                         response.on_hover_text(format!(
                             "{}\nCopy to an empty folder or open another library.",
                             lib.folder.display()
                         ))
+                    } else if name == "update" {
+                        response.on_hover_text("Download the signed update and restart HoverLibrary in this folder.")
+                    } else if name == "check" {
+                        response.on_hover_text("Check GitHub for a newer version of HoverLibrary.")
                     } else {
                         response
                     };
@@ -1792,12 +1942,14 @@ impl eframe::App for App {
                     let filled = name == "add";
                     if filled {
                         p.rect_filled(place, 17, brown);
+                    } else if name == "update" {
+                        p.rect_filled(place, 14, CREAM);
                     }
                     if glow > 0. || press > 0. {
                         let tint = if filled { [255, 248, 236] } else { [103, 65, 33] };
                         p.rect_filled(
                             place,
-                            if filled { 17 } else { 9 },
+                            if filled { 17 } else if name == "update" { 14 } else { 9 },
                             Color32::from_rgba_unmultiplied(
                                 tint[0],
                                 tint[1],
@@ -1819,6 +1971,22 @@ impl eframe::App for App {
                             );
                         }
                         p.galley(pos2(x + 14., y - label.size().y / 2.), label, CREAM);
+                    } else if name == "check" {
+                        let ink = Color32::from_rgb(116, 71, 44);
+                        let text = p.layout_no_wrap(check_label.to_owned(), lettering, ink);
+                        let start = place.center().x - (text.size().x + 22.) / 2.;
+                        p.text(pos2(start + 7., y), Align2::CENTER_CENTER, "\u{E72C}",
+                            FontId::new(14., FontFamily::Name("Icons".into())), ink);
+                        p.galley(pos2(start + 22., y - text.size().y / 2.), text, ink);
+                    } else if name == "update" {
+                        if let Some(version) = available {
+                            let p = p.with_clip_rect(place);
+                            p.text(place.center() - vec2(0., 9.), Align2::CENTER_CENTER,
+                                if installing { "Updating…".to_owned() } else { format!("v{version} available") },
+                                FontId::proportional(12.), dust);
+                            p.text(place.center() + vec2(0., 8.), Align2::CENTER_CENTER,
+                                if installing { "Please wait" } else { "Update and restart" }, lettering, Color32::from_rgb(116, 71, 44));
+                        }
                     } else {
                         p.text(
                             place.center(),
@@ -1829,7 +1997,23 @@ impl eframe::App for App {
                         );
                     }
                     if tap(response.rect) && active && edge_zone.is_none() {
-                        if filled {
+                        if name == "check" {
+                            manual = true;
+                        } else if name == "update" {
+                            if let Some(version) = available.cloned() && self.checking.is_none() && self.naming.is_none() && !closing {
+                                let wake = ctx.clone();
+                                let (tx, rx) = mpsc::channel();
+                                if std::thread::Builder::new().spawn(move || {
+                                    let _ = tx.send(UpdateCheck::install(&version, None));
+                                    wake.request_repaint();
+                                }).is_ok() {
+                                    self.installing = Some(rx);
+                                } else {
+                                    self.error = "Couldn’t start the update.".into();
+                                }
+                                ctx.request_repaint();
+                            }
+                        } else if filled {
                             let mut picker = rfd::FileDialog::new()
                                 .set_parent(frame)
                                 .add_filter("Books", &["epub", "fb2"]);
@@ -1848,7 +2032,7 @@ impl eframe::App for App {
                         }
                     }
                 }
-                let view = Rect::from_min_max(screen.min + vec2(16., 96.), screen.max);
+                let view = Rect::from_min_max(screen.min + vec2(16., header), screen.max);
                 if lib.books.is_empty() {
                     let middle = pos2(view.center().x - 8., view.center().y - 70.);
                     let p = ui.painter();
@@ -2134,7 +2318,7 @@ impl eframe::App for App {
                 if scrolled.round() > 0. {
                     ui.painter().rect_filled(
                         Rect::from_min_size(
-                            pos2(screen.left(), screen.top() + 95.),
+                            pos2(screen.left(), view.top() - 1.),
                             vec2(screen.width(), 1.),
                         ),
                         0,
@@ -2911,6 +3095,37 @@ impl eframe::App for App {
                 }
                 self.covers.retain(|k, _| visible.contains(k));
             });
+
+        if let Some((_, requested)) = &mut self.checking {
+            *requested |= manual;
+        } else if (manual || self.updates.is_none()) && self.installing.is_none() && !closing {
+            let (tx, rx) = mpsc::channel();
+            let home = self.home.clone();
+            let wake = ctx.clone();
+            self.checking = Some((rx, manual));
+            self.update_notice = None;
+            let _ = std::thread::Builder::new().spawn(move || {
+                let check = UpdateCheck::check(&home, || {
+                    if cfg!(test) {
+                        return None;
+                    }
+                    let url = "https://api.github.com/repos/AidarSource/hoverlibrary-ebook-reader/releases/latest";
+                    CLIENT.get(url)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("User-Agent", "HoverLibrary")
+                        .call()
+                        .ok()?
+                        .body_mut()
+                        .with_config()
+                        .limit(1024 * 1024)
+                        .read_to_string()
+                        .ok()
+                });
+                let _ = tx.send(check);
+                wake.request_repaint();
+            });
+            ctx.request_repaint();
+        }
 
         match caption {
             Some(0) => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),

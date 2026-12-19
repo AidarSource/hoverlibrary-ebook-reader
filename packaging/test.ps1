@@ -26,6 +26,7 @@ if (!$iss.Contains('{autoprograms}') -or !$iss.Contains('{autodesktop}')) { thro
 $iss = $iss.Replace('{autoprograms}', '{src}').Replace('{autodesktop}', '{src}\Desktop').Replace('AppId=HoverLibrary', "CreateUninstallRegKey=no`r`nAppId=Trial$([guid]::NewGuid())").Replace('AppMutex=HoverLibraryInstance','AppMutex=HoverLibraryPackageTest').Replace('..\', "$PWD\")
 $iss | Set-Content "$trial/test.iss" -Encoding utf8BOM
 $appVersion = (Get-Content Cargo.toml | Select-String '^version = "([^"]+)"').Matches[0].Groups[1].Value
+if ((Get-Item "$portable/HoverLibrary.exe").VersionInfo.FileVersion -cne $appVersion) { throw 'Portable executable version does not match the release tag' }
 & target/inno/ISCC.exe /Q "/DAppVersion=$appVersion" "/O$trial" "$trial/test.iss"
 if ($LASTEXITCODE) { throw 'Test installer failed to compile' }
 foreach ($task in '/TASKS=""','/TASKS=desktopicon') {

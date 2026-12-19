@@ -1046,6 +1046,199 @@ fn reading_column_uses_space_beside_progress() {
 }
 
 #[test]
+fn update_check_fetches_on_consecutive_launches_and_keeps_offline_result() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    let new = Version::new(999, 10, 0);
+    let found = UpdateCheck::check(home, || {
+        Some(r#"{"tag_name":"v999.10.0","draft":false,"prerelease":false}"#.into())
+    });
+    assert_eq!(found.available.as_ref(), Some(&new));
+    let restarted = UpdateCheck::check(home, || {
+        Some(r#"{"tag_name":"v999.11.0","draft":false,"prerelease":false}"#.into())
+    });
+    assert_eq!(restarted.available, Some(Version::new(999, 11, 0)));
+    let offline = UpdateCheck::check(home, || None);
+    assert!(offline.failed);
+    assert_eq!(offline.available, restarted.available);
+    let current = UpdateCheck::check(home, || {
+        Some(
+            serde_json::json!({"tag_name":format!("v{VERSION}"),"draft":false,"prerelease":false})
+                .to_string(),
+        )
+    });
+    assert!(!current.failed && current.available.is_none());
+    let renewed = UpdateCheck::check(home, || {
+        Some(r#"{"tag_name":"v999.10.0","draft":false,"prerelease":false}"#.into())
+    });
+    assert_eq!(renewed.available, Some(new));
+}
+
+#[test]
+fn update_check_starts_once_even_before_folder_selection() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        None,
+        Appearance::default(),
+        Dialog::Folder,
+        String::new(),
+    );
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Display", "Strong", "SemiBold", "Medium", "Icons"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let _ = ctx.run(RawInput::default(), |ctx| app.update(ctx, &mut frame));
+    assert!(app.checking.is_some() || app.updates.is_some());
+    let (tx, rx) = mpsc::channel();
+    app.checking = Some((rx, false));
+    tx.send(UpdateCheck {
+        available: None,
+        failed: true,
+    })
+    .unwrap();
+    for _ in 0..3 {
+        let _ = ctx.run(RawInput::default(), |ctx| app.update(ctx, &mut frame));
+        assert!(app.checking.is_none() && app.updates.as_ref().is_some_and(|u| u.failed));
+        assert!(app.update_notice.is_none());
+    }
+}
+
+#[test]
+fn update_check_rejects_unstable_malformed_and_older_releases() {
+    let home = tempdir().unwrap();
+    for body in [
+        r#"{"tag_name":"v999.0.0","draft":true,"prerelease":false}"#,
+        r#"{"tag_name":"v999.0.0","draft":false,"prerelease":true}"#,
+        r#"{"tag_name":"v999.0.0-rc.1","draft":false,"prerelease":false}"#,
+        r#"{"tag_name":"v999.0.0/other","draft":false,"prerelease":false}"#,
+        r#"{"tag_name":"v999.0.0"}"#,
+        "offline",
+    ] {
+        let check = UpdateCheck::check(home.path(), || Some(body.into()));
+        assert!(check.failed && check.available.is_none(), "{body}");
+    }
+    let old = UpdateCheck::check(home.path(), || {
+        Some(r#"{"tag_name":"v0.0.1","draft":false,"prerelease":false}"#.into())
+    });
+    assert!(!old.failed && old.available.is_none());
+}
+
+#[test]
+fn update_signature_binds_package_version_and_key() {
+    use ed25519_dalek::{Signer, SigningKey, VerifyingKey, pkcs8::DecodePublicKey};
+    use sha2::{Digest, Sha256};
+    use update::SignedRelease;
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let public = VerifyingKey::from_public_key_pem(include_str!("release-public.pem")).unwrap();
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        "HoverLibrary/HoverLibrary.exe",
+        SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(b"MZtrial").unwrap();
+    let mut data = zip.finish().unwrap().into_inner();
+    let version = Version::new(999, 0, 0);
+    let message = format!(
+        "HoverLibrary-Portable.zip\nv999.0.0\n{:x}\n",
+        Sha256::digest(&data)
+    );
+    let sig = signer.sign(message.as_bytes()).to_bytes();
+    assert_eq!(
+        SignedRelease::new(&version, data.clone(), &sig, &key)
+            .unwrap()
+            .0,
+        b"MZtrial"
+    );
+    assert!(SignedRelease::new(&version, data.clone(), &sig, &public).is_err());
+    assert!(SignedRelease::new(&Version::new(999, 0, 1), data.clone(), &sig, &key).is_err());
+    assert!(SignedRelease::new(&version, data.clone(), &[], &key).is_err());
+    data.push(0);
+    assert!(SignedRelease::new(&version, data, &sig, &key).is_err());
+}
+
+#[test]
+fn update_controls_fit_library_and_report_manual_status() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Display", "Strong", "SemiBold", "Medium", "Icons"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: Some(Version::new(999, 0, 0)),
+        failed: false,
+    });
+    for width in [560., 1020., 1079., 1080., 1180.] {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 500.))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        let labels: HashMap<_, _> = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(t) => {
+                    Some((t.galley.text(), Rect::from_min_size(t.pos, t.galley.size())))
+                }
+                _ => None,
+            })
+            .collect();
+        let version = labels[concat!("v", env!("CARGO_PKG_VERSION"))];
+        let check = labels["Check for updates"];
+        let install = labels["Update and restart"];
+        assert!(version.left() >= 0. && version.right() < install.left());
+        assert!(install.right() < check.left() && check.right() < width);
+        assert!(!install.intersects(labels["Library Folder…"]));
+        assert!(!version.intersects(labels["Library"]));
+        if version.center().y < 85. {
+            assert!(version.left() > labels["Library"].right() + 152.);
+        }
+        assert!(labels.contains_key("v999.0.0 available"));
+    }
+    let (tx, rx) = mpsc::channel();
+    app.checking = Some((rx, true));
+    tx.send(UpdateCheck {
+        available: None,
+        failed: false,
+    })
+    .unwrap();
+    let out = ctx.run(RawInput::default(), |ctx| app.update(ctx, &mut frame));
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Up to date"))
+    );
+    assert!(
+        !out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Update and restart"))
+    );
+}
+
+#[test]
 fn application_identity() {
     assert_eq!(APP_NAME, "HoverLibrary");
     assert_eq!(env!("CARGO_PKG_NAME"), "hoverlibrary");
