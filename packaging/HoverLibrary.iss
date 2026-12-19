@@ -32,6 +32,9 @@ Source: "..\fonts\OpenSans-OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\HoverLibrary"; Filename: "{app}\HoverLibrary.exe"; AppUserModelID: HoverLibrary
 Name: "{autodesktop}\HoverLibrary"; Filename: "{app}\HoverLibrary.exe"; AppUserModelID: HoverLibrary; Tasks: desktopicon
 
+[Run]
+Filename: "{app}\HoverLibrary.exe"; Description: "Launch HoverLibrary"; Flags: postinstall nowait skipifsilent
+
 [Code]
 function NextButtonClick(CurPageID: Integer): Boolean;
 var

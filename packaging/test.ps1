@@ -1,6 +1,8 @@
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot\.."
 $iss = Get-Content -Raw packaging/HoverLibrary.iss
+$launch = 'Filename: "{app}\HoverLibrary.exe"; Description: "Launch HoverLibrary"; Flags: postinstall nowait skipifsilent'
+if (!$iss.Replace("`r`n","`n").Contains("[Run]`n$launch`n")) { throw 'Expected a checked launch option on Finish for interactive installs only' }
 foreach ($setting in 'DisableProgramGroupPage=yes','DefaultDirName={autopf64}\HoverLibrary','DisableDirPage=no','PrivilegesRequired=admin','PrivilegesRequiredOverridesAllowed=dialog') {
     if (($iss -split '\r?\n') -notcontains $setting) { throw "Missing installer setting: $setting" }
 }
