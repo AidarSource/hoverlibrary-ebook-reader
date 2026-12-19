@@ -1,0 +1,10 @@
+Extract the entire HoverLibrary folder before launching HoverLibrary.exe.
+Keep both font licenses with the executable.
+
+For Windows Search, double-click Start Menu Shortcut.cmd and type A.
+Repeat after moving the folder. Type R before deleting the folder to remove
+its shortcut. Search for HoverLibrary Portable.
+
+This is a no-install build. It shares settings, dictionary cache and the
+single-instance lock with the installed edition. Close one before starting
+the other. Books stay in the library folder you select.
