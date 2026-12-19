@@ -4,11 +4,21 @@ HoverLibrary is an EPUB and FB2 ebook reader for Windows with a built-in English
 
 ## Screenshots
 
-| Library | Reading view |
-| --- | --- |
-| [![Library with book covers and a Continue Reading button](docs/screenshots/library.png)](docs/screenshots/library.png) | [![Reading view with a centered text column and progress indicator](docs/screenshots/reader.png)](docs/screenshots/reader.png) |
-| **Hover dictionary** | **Appearance** |
-| [![Definition and example for “unique” over the page](docs/screenshots/dictionary.png)](docs/screenshots/dictionary.png) | [![Appearance panel with themes, colors, text size and margins](docs/screenshots/appearance.png)](docs/screenshots/appearance.png) |
+### Library
+
+[![Library with book covers and a Continue Reading button](docs/screenshots/library.png)](docs/screenshots/library.png)
+
+### Reading view
+
+[![Reading view with a centered text column and progress indicator](docs/screenshots/reader.png)](docs/screenshots/reader.png)
+
+### Hover dictionary
+
+[![Definition and example for “unique” over the page](docs/screenshots/dictionary.png)](docs/screenshots/dictionary.png)
+
+### Appearance
+
+[![Appearance panel with themes, colors, text size and margins](docs/screenshots/appearance.png)](docs/screenshots/appearance.png)
 
 ## Platform support
 
