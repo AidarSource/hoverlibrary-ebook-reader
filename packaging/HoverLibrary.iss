@@ -2,9 +2,11 @@
 AppId=HoverLibrary
 AppName=HoverLibrary
 AppVersion={#AppVersion}
-DefaultDirName={localappdata}\Programs\HoverLibrary
+DefaultDirName={autopf64}\HoverLibrary
 DisableDirPage=no
-PrivilegesRequired=lowest
+DisableProgramGroupPage=yes
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 SetupIconFile=..\icon.ico
 UninstallDisplayIcon={app}\HoverLibrary.exe
@@ -27,8 +29,8 @@ Source: "..\fonts\Inter-OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\fonts\OpenSans-OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\HoverLibrary"; Filename: "{app}\HoverLibrary.exe"; AppUserModelID: HoverLibrary
-Name: "{userdesktop}\HoverLibrary"; Filename: "{app}\HoverLibrary.exe"; AppUserModelID: HoverLibrary; Tasks: desktopicon
+Name: "{autoprograms}\HoverLibrary"; Filename: "{app}\HoverLibrary.exe"; AppUserModelID: HoverLibrary
+Name: "{autodesktop}\HoverLibrary"; Filename: "{app}\HoverLibrary.exe"; AppUserModelID: HoverLibrary; Tasks: desktopicon
 
 [Code]
 function NextButtonClick(CurPageID: Integer): Boolean;

@@ -1,5 +1,9 @@
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot\.."
+$iss = Get-Content -Raw packaging/HoverLibrary.iss
+foreach ($setting in 'DisableProgramGroupPage=yes','DefaultDirName={autopf64}\HoverLibrary','DisableDirPage=no','PrivilegesRequired=admin','PrivilegesRequiredOverridesAllowed=dialog') {
+    if (($iss -split '\r?\n') -notcontains $setting) { throw "Missing installer setting: $setting" }
+}
 $trial = (New-Item "target/Test $([guid]::NewGuid())" -ItemType Directory).FullName
 Expand-Archive dist/HoverLibrary-Portable.zip "$trial/portable"
 $portable = "$trial\portable\HoverLibrary"
@@ -16,14 +20,14 @@ $link = "$trial\HoverLibrary Portable.lnk"
 if ($LASTEXITCODE -or $shell.CreateShortcut($link).TargetPath -ne "$portable\HoverLibrary.exe") { throw 'Portable shortcut failed' }
 & $cmd R
 if ($LASTEXITCODE -or (Test-Path $link)) { throw 'Portable shortcut removal failed' }
-$iss = Get-Content -Raw packaging/HoverLibrary.iss
-if (!$iss.Contains('{userprograms}') -or !$iss.Contains('{userdesktop}')) { throw 'Missing shortcuts' }
-$iss = $iss.Replace('{userprograms}', '{src}').Replace('{userdesktop}', '{src}\Desktop').Replace('AppId=HoverLibrary', "CreateUninstallRegKey=no`r`nAppId=Trial$([guid]::NewGuid())").Replace('AppMutex=HoverLibraryInstance','AppMutex=HoverLibraryPackageTest').Replace('..\', "$PWD\")
+if (!$iss.Contains('{autoprograms}') -or !$iss.Contains('{autodesktop}')) { throw 'Missing shortcuts' }
+$iss = $iss.Replace('{autoprograms}', '{src}').Replace('{autodesktop}', '{src}\Desktop').Replace('AppId=HoverLibrary', "CreateUninstallRegKey=no`r`nAppId=Trial$([guid]::NewGuid())").Replace('AppMutex=HoverLibraryInstance','AppMutex=HoverLibraryPackageTest').Replace('..\', "$PWD\")
 $iss | Set-Content "$trial/test.iss" -Encoding utf8BOM
-& target/inno/ISCC.exe /Q /DAppVersion=1.0.0 "/O$trial" "$trial/test.iss"
+$appVersion = (Get-Content Cargo.toml | Select-String '^version = "([^"]+)"').Matches[0].Groups[1].Value
+& target/inno/ISCC.exe /Q "/DAppVersion=$appVersion" "/O$trial" "$trial/test.iss"
 if ($LASTEXITCODE) { throw 'Test installer failed to compile' }
 foreach ($task in '/TASKS=""','/TASKS=desktopicon') {
-    $setup = Start-Process "$trial/HoverLibrary-Setup.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$trial\Custom Location`" $task /LOG=`"$trial\setup.log`"" -WindowStyle Hidden -Wait -PassThru
+    $setup = Start-Process "$trial/HoverLibrary-Setup.exe" -ArgumentList "/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$trial\Custom Location`" $task /LOG=`"$trial\setup.log`"" -WindowStyle Hidden -Wait -PassThru
     if ($setup.ExitCode) { throw "Setup failed. See $trial\setup.log" }
     if ($shell.CreateShortcut("$trial\HoverLibrary.lnk").TargetPath -ne "$installed\HoverLibrary.exe") { throw 'Installer shortcut failed' }
     if ((Test-Path "$trial/Desktop/HoverLibrary.lnk") -ne ($task -eq '/TASKS=desktopicon')) { throw 'Desktop option failed' }
