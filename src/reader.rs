@@ -610,7 +610,7 @@ impl Reader {
                     unit,
                     delta,
                     modifiers,
-                } if modifiers.ctrl => {
+                } if modifiers.ctrl || modifiers.command => {
                     self.zoom_delta += match unit {
                         MouseWheelUnit::Line => delta.y * 120.,
                         MouseWheelUnit::Point => delta.y * 120. / 38.4,
@@ -627,19 +627,21 @@ impl Reader {
                     modifiers,
                     ..
                 } if !modifiers.alt => match key {
-                    Key::Num0 if modifiers.ctrl => zoom_reset = true,
+                    Key::Num0 if modifiers.ctrl || modifiers.command => zoom_reset = true,
                     Key::Plus => steps += 1,
-                    Key::Equals if modifiers.ctrl || modifiers.shift => steps += 1,
+                    Key::Equals if modifiers.ctrl || modifiers.command || modifiers.shift => {
+                        steps += 1
+                    }
                     Key::Minus => steps -= 1,
                     _ => {}
                 },
                 _ => {}
             }
         }
-        if ctx.input(|i| !i.modifiers.ctrl)
+        if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.command)
             && !events
                 .iter()
-                .any(|e| matches!(e, Event::MouseWheel { modifiers, .. } if modifiers.ctrl))
+                .any(|e| matches!(e, Event::MouseWheel { modifiers, .. } if modifiers.ctrl || modifiers.command))
         {
             self.zoom_delta = 0.;
         }
@@ -693,22 +695,28 @@ impl Reader {
                 .iter()
                 .all(|c| c.is_whitespace())
         };
-        let mut wheel_lines = 3u32;
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
-                0x68,
-                0,
-                std::ptr::addr_of_mut!(wheel_lines).cast(),
-                0,
-            );
-        }
+        #[cfg(windows)]
+        let wheel_lines = {
+            let mut lines = 3u32;
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                    0x68,
+                    0,
+                    std::ptr::addr_of_mut!(lines).cast(),
+                    0,
+                );
+            }
+            lines
+        };
+        #[cfg(unix)]
+        let wheel_lines = 3u32;
         for event in &events {
             match event {
                 Event::MouseWheel {
                     unit,
                     delta,
                     modifiers,
-                } if !modifiers.ctrl && !self.panel && delta.y != 0. => {
+                } if !modifiers.ctrl && !modifiers.command && !self.panel && delta.y != 0. => {
                     let n = wheel_lines as f32;
                     let reach = (lh
                         * if wheel_lines > 0 && wheel_lines < 20 {
@@ -764,7 +772,7 @@ impl Reader {
                     repeat,
                     modifiers,
                     ..
-                } if !modifiers.alt && !modifiers.ctrl => {
+                } if !modifiers.alt && !modifiers.ctrl && !modifiers.command => {
                     let step = match key {
                         Key::ArrowDown => 1,
                         Key::ArrowUp => -1,
@@ -919,8 +927,20 @@ impl Reader {
                     pressed: true,
                     modifiers,
                     ..
-                } if modifiers.ctrl => self.selection = [0, page.chars.len()],
-                Event::Copy => {
+                } if modifiers.ctrl || modifiers.command => self.selection = [0, page.chars.len()],
+                Event::Copy
+                | Event::Key {
+                    key: Key::C,
+                    pressed: true,
+                    repeat: false,
+                    modifiers:
+                        Modifiers {
+                            ctrl: true,
+                            alt: false,
+                            ..
+                        },
+                    ..
+                } => {
                     let mut selected = self.selection;
                     selected.sort();
                     let [lo, hi] = selected.map(|n| n.min(page.chars.len()));

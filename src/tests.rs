@@ -38,15 +38,20 @@ fn launch_keeps_background_and_shadow_layers_stable() {
             app.clear_color(&Visuals::light()),
             WARM.to_normalized_gamma_f32()
         );
-        let mut shadows = 0;
+        let mut shadows = Vec::new();
         for shape in output.shapes {
             if let Shape::Rect(rect) = shape.shape
-                && rect.fill == Color32::from_black_alpha(1)
+                && rect.rect.height() > rect.rect.width()
+                && rect.rect.width() >= 112.
+                && (7..=22).contains(&rect.corner_radius.nw)
             {
-                shadows += 1;
+                shadows.push(rect.fill);
             }
         }
-        assert_eq!(shadows, 6);
+        assert_eq!(
+            shadows,
+            [1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6].map(Color32::from_black_alpha)
+        );
     }
 }
 
@@ -1138,25 +1143,36 @@ fn update_signature_binds_package_version_and_key() {
     let key = signer.verifying_key();
     let public = VerifyingKey::from_public_key_pem(include_str!("release-public.pem")).unwrap();
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    zip.start_file(
-        "HoverLibrary/HoverLibrary.exe",
-        SimpleFileOptions::default(),
-    )
-    .unwrap();
-    zip.write_all(b"MZtrial").unwrap();
+    let (name, binary) = if cfg!(target_os = "linux") {
+        (
+            "HoverLibrary/HoverLibrary",
+            b"\x7fELF\x02\x01trial".as_slice(),
+        )
+    } else {
+        ("HoverLibrary/HoverLibrary.exe", b"MZtrial".as_slice())
+    };
+    zip.start_file(name, SimpleFileOptions::default()).unwrap();
+    zip.write_all(binary).unwrap();
     let mut data = zip.finish().unwrap().into_inner();
     let version = Version::new(999, 0, 0);
-    let message = format!(
-        "HoverLibrary-Portable.zip\nv999.0.0\n{:x}\n",
-        Sha256::digest(&data)
-    );
+    let (package, other) = if cfg!(target_os = "macos") {
+        ("HoverLibrary-macOS.zip", "HoverLibrary-Portable.zip")
+    } else if cfg!(target_os = "linux") {
+        ("HoverLibrary-Linux-x86_64.zip", "HoverLibrary-Portable.zip")
+    } else {
+        ("HoverLibrary-Portable.zip", "HoverLibrary-macOS.zip")
+    };
+    let message = format!("{package}\nv999.0.0\n{:x}\n", Sha256::digest(&data));
     let sig = signer.sign(message.as_bytes()).to_bytes();
-    assert_eq!(
-        SignedRelease::new(&version, data.clone(), &sig, &key)
-            .unwrap()
-            .0,
-        b"MZtrial"
-    );
+    let signed = SignedRelease::new(&version, data.clone(), &sig, &key).unwrap();
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(signed.0, binary);
+    #[cfg(target_os = "macos")]
+    assert!(update::MacUpdate::new(tempdir().unwrap().path(), signed).is_err());
+    let wrong = signer
+        .sign(message.replace(package, other).as_bytes())
+        .to_bytes();
+    assert!(SignedRelease::new(&version, data.clone(), &wrong, &key).is_err());
     assert!(SignedRelease::new(&version, data.clone(), &sig, &public).is_err());
     assert!(SignedRelease::new(&Version::new(999, 0, 1), data.clone(), &sig, &key).is_err());
     assert!(SignedRelease::new(&version, data.clone(), &[], &key).is_err());
@@ -1242,6 +1258,294 @@ fn update_controls_fit_library_and_report_manual_status() {
 fn application_identity() {
     assert_eq!(APP_NAME, "HoverLibrary");
     assert_eq!(env!("CARGO_PKG_NAME"), "hoverlibrary");
+}
+
+#[test]
+fn macos_bundle_stages_only_required_files_and_cleans_up() {
+    use update::{MacUpdate, SignedRelease};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    for complete in [false, true] {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for name in [
+            "Info.plist",
+            "MacOS/HoverLibrary",
+            "Resources/HoverLibrary.icns",
+            "Resources/Inter-OFL.txt",
+            "Resources/OpenSans-OFL.txt",
+            "Resources/unrelated",
+            "_CodeSignature/CodeResources",
+        ] {
+            if !complete && name == "MacOS/HoverLibrary" {
+                continue;
+            }
+            zip.start_file(
+                format!("HoverLibrary.app/Contents/{name}"),
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(name.as_bytes()).unwrap();
+        }
+        let release = SignedRelease(zip.finish().unwrap().into_inner());
+        let result = MacUpdate::new(root, release);
+        if complete {
+            let update = result.unwrap();
+            assert!(update.bundle.starts_with(update.stage.path()));
+            let contents = update.bundle.join("Contents");
+            assert_eq!(
+                fs::read(contents.join("MacOS/HoverLibrary")).unwrap(),
+                b"MacOS/HoverLibrary"
+            );
+            assert!(contents.join("_CodeSignature/CodeResources").is_file());
+            assert!(!contents.join("Resources/unrelated").exists());
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(zip) = std::env::var_os("HOVERLIBRARY_MACOS_PACKAGE") {
+        let update = MacUpdate::new(root, SignedRelease(fs::read(zip).unwrap())).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--all-architectures"])
+                .arg(&update.bundle)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[test]
+fn macos_finder_metadata_allows_copy_and_preserves_unrelated_files() {
+    let home = tempdir().unwrap();
+    let source = tempdir().unwrap();
+    let dest = tempdir().unwrap();
+    let path = home.path().join("sample.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), source.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Position(11, -2.25, 0.375)).unwrap();
+    let finder = dest.path().join(".DS_Store");
+    fs::write(&finder, b"finder").unwrap();
+    let copied = Library::open(home.path(), dest.path(), Some(&lib), false).unwrap();
+    assert_eq!(copied.books[0].progress, Some(0.375));
+    assert_eq!(
+        fs::read_to_string(copied.books[0].file.as_ref().unwrap()).unwrap(),
+        STORY
+    );
+    assert_eq!(fs::read(finder).unwrap(), b"finder");
+    let other = tempdir().unwrap();
+    fs::create_dir(other.path().join(".DS_Store")).unwrap();
+    assert!(Library::open(home.path(), other.path(), Some(&lib), false).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_rejects_links_and_handles_long_unicode_names() {
+    use std::os::unix::fs::symlink;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let linked = home.path().join("linked");
+    symlink(root.path(), &linked).unwrap();
+    assert!(Library::open(home.path(), &linked, None, false).is_err());
+    let index = root.path().join("library.db");
+    let outside = home.path().join("outside");
+    symlink(&outside, &index).unwrap();
+    assert!(Library::open(home.path(), root.path(), None, false).is_err());
+    assert!(!outside.exists());
+    fs::remove_file(index).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let file = home.path().join("original.fb2");
+    fs::write(&file, STORY.replace("Quiet Garden", &"書".repeat(110))).unwrap();
+    let id = lib.import(&file).unwrap();
+    let copy = lib.books[0].file.clone().unwrap();
+    assert_eq!(copy.file_stem().unwrap().len(), 8);
+    drop(lib);
+    let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert_eq!(lib.books[0].file.as_ref(), Some(&copy));
+    fs::remove_file(&copy).unwrap();
+    symlink(&file, &copy).unwrap();
+    assert!(lib.remove(id).is_err());
+    assert!(file.exists());
+    fs::remove_file(&copy).unwrap();
+    fs::copy(&file, &copy).unwrap();
+    lib.update(id, Change::Rename("Test")).unwrap();
+    let collision = lib.books[0].dir.join("test.fb2");
+    if !collision.exists() {
+        fs::write(&collision, "unrelated").unwrap();
+        assert!(lib.update(id, Change::Rename("test")).is_err());
+        assert_eq!(
+            fs::read_to_string(lib.books[0].dir.join("test.fb2")).unwrap(),
+            "unrelated"
+        );
+    } else {
+        lib.update(id, Change::Rename("test")).unwrap();
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            fs::read(lib.books[0].file.as_ref().unwrap()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn macos_reader_accepts_command_and_control_with_trackpad_and_keys() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let path = home.path().join("sample.fb2");
+    fs::write(
+        &path,
+        STORY.replace("First", &"<p>Garden text</p>".repeat(45)),
+    )
+    .unwrap();
+    let book = lib.import(&path).unwrap();
+    let reader = Reader::open(&mut lib, book).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.reader = Some(reader);
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: false,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Bold",
+        "Regular",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    for modifiers in [Modifiers::MAC_CMD | Modifiers::COMMAND, Modifiers::CTRL] {
+        for key in [
+            None,
+            Some(Key::A),
+            Some(Key::Num0),
+            Some(Key::Comma),
+            Some(Key::Escape),
+        ] {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                modifiers,
+                focused: true,
+                ..Default::default()
+            };
+            if let Some(key) = key {
+                input.events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+                if key == Key::A {
+                    input.events.push(if modifiers.ctrl {
+                        Event::Key {
+                            key: Key::C,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                        }
+                    } else {
+                        Event::Copy
+                    });
+                }
+            } else {
+                input.events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., 40.),
+                    modifiers,
+                });
+            }
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            match key {
+                None => assert_eq!(app.look.zoom, 105),
+                Some(Key::A) => {
+                    assert!(out.platform_output.commands.iter().any(
+                        |c| matches!(c,OutputCommand::CopyText(t) if t.contains("Garden text"))
+                    ))
+                }
+                Some(Key::Num0) => assert_eq!(app.look.zoom, 100),
+                Some(Key::Comma) => assert!(app.reader.as_ref().unwrap().panel),
+                _ => assert!(!app.reader.as_ref().unwrap().panel),
+            }
+        }
+    }
+}
+
+#[test]
+fn macos_titlebar_works_without_windows_fonts() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: false,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Display", "Strong", "SemiBold", "Medium"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    for (index, expected) in [
+        ViewportCommand::Minimized(true),
+        ViewportCommand::Maximized(true),
+        ViewportCommand::Close,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pos = pos2(1180. - 115. + 46. * index as f32, 16.);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            ..Default::default()
+        };
+        input.events.push(Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            input.events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let result = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        assert!(
+            result.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&expected)
+        );
+        assert!(result.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment {points, ..} if points[0].x > 1140. && points[0].y < 24.)));
+    }
 }
 
 #[test]

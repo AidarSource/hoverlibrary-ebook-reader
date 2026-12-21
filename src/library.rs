@@ -2,11 +2,12 @@ use crate::import::Publication;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
 use std::{
     collections::HashMap,
     fs,
     io::Write,
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -57,11 +58,19 @@ impl Names {
             .filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c))
             .collect();
         let stem: String = clean.trim_matches('.').chars().take(72).collect();
+        #[cfg(unix)]
+        let stem = &stem[..stem.floor_char_boundary(242)];
+        #[cfg(windows)]
+        let stem = stem.as_str();
         let dir = root.join(format!(
             "{}-{}",
-            if stem.is_empty() { "Book" } else { &stem },
+            if stem.is_empty() { "Book" } else { stem },
             &digest[..12]
         ));
+        #[cfg(windows)]
+        let too_long = dir.join(&base).as_os_str().encode_wide().count() > 254;
+        #[cfg(unix)]
+        let too_long = base.len() + 1 + ext.len() > 255;
         let upper = base.to_uppercase();
         let device = upper.split('.').next().unwrap_or("");
         let invalid = matches!(device, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
@@ -77,7 +86,7 @@ impl Names {
                 .chars()
                 .any(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'�'))
             || base.chars().count() > 120
-            || dir.join(&base).as_os_str().encode_wide().count() > 254
+            || too_long
             || base.len() >= 32 && base.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-');
         let base = if invalid {
             format!(
@@ -93,15 +102,15 @@ impl Names {
         })
     }
 }
-use std::os::windows::ffi::OsStrExt;
 struct Local;
 impl Local {
     fn new(path: &Path) -> Result<Self> {
-        ensure!(
-            fs::symlink_metadata(path)?.file_attributes() & 0x400 == 0,
-            "Linked library data at {}",
-            path.display()
-        );
+        let meta = fs::symlink_metadata(path)?;
+        #[cfg(windows)]
+        let linked = meta.file_attributes() & 0x400 != 0;
+        #[cfg(unix)]
+        let linked = meta.is_symlink();
+        ensure!(!linked, "Linked library data at {}", path.display());
         Ok(Self)
     }
 }
@@ -113,7 +122,13 @@ impl Library {
         );
         Local::new(folder)?;
         let index = folder.join("library.db");
-        if fs::read_dir(folder)?.next().is_none() {
+        ensure!(!index.is_symlink(), "Linked library index");
+        let empty = fs::read_dir(folder)?.all(|entry| {
+            entry.is_ok_and(|e| {
+                e.file_name() == ".DS_Store" && e.file_type().is_ok_and(|t| t.is_file())
+            })
+        });
+        if empty {
             ensure!(
                 !saved,
                 "Your saved library is missing. Reconnect the drive or choose another library."
@@ -170,6 +185,7 @@ impl Library {
             }
             Local::new(&dir)?;
             let meta = dir.join("metadata.db");
+            ensure!(!meta.is_symlink(), "Linked book metadata");
             if !meta.try_exists()? {
                 continue;
             }
@@ -188,7 +204,7 @@ impl Library {
         let mut recovered = None;
         let mut fresh = !index.try_exists()?;
         ensure!(
-            !fresh || !volumes.is_empty() || fs::read_dir(folder)?.next().is_none(),
+            !fresh || !volumes.is_empty() || empty,
             "Choose an empty folder or an existing HoverLibrary library."
         );
         if !fresh {
@@ -542,11 +558,22 @@ impl Library {
                     );
                     let target = b.dir.join(names.file);
                     if target != *file {
-                        ensure!(
-                            !target.try_exists()?
-                                || target.as_os_str().eq_ignore_ascii_case(file.as_os_str()),
-                            "A different file already uses this name."
-                        );
+                        #[cfg(windows)]
+                        let available = !target.try_exists()?
+                            || target.as_os_str().eq_ignore_ascii_case(file.as_os_str());
+                        #[cfg(unix)]
+                        let available = {
+                            use std::os::unix::fs::MetadataExt;
+                            match fs::symlink_metadata(&target) {
+                                Ok(other) => {
+                                    let current = fs::symlink_metadata(&*file)?;
+                                    (current.dev(), current.ino()) == (other.dev(), other.ino())
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                                Err(e) => return Err(e.into()),
+                            }
+                        };
+                        ensure!(available, "A different file already uses this name.");
                         fs::rename(&*file, &target)?;
                         *file = target;
                     }

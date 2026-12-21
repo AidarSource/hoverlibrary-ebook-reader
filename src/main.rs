@@ -1,4 +1,4 @@
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod dictionary;
 mod import;
 mod library;
@@ -8,22 +8,28 @@ mod tests;
 mod update;
 use eframe::egui::{text::LayoutJob, *};
 use library::{Change, Library};
+#[cfg(any(windows, target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use reader::{Appearance, Reader, THEMES};
+#[cfg(any(windows, test))]
 use semver::Version;
 use std::{
     collections::HashMap,
     env, fs,
     path::PathBuf,
-    ptr,
-    sync::{
-        LazyLock, OnceLock,
-        atomic::{AtomicI32, Ordering::Relaxed},
-        mpsc,
-    },
+    sync::{LazyLock, mpsc},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use std::{
+    ptr,
+    sync::{
+        OnceLock,
+        atomic::{AtomicI32, Ordering::Relaxed},
+    },
+};
 use update::UpdateCheck;
+#[cfg(windows)]
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -57,11 +63,13 @@ static CLIENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
 const BROWN: Color32 = Color32::from_rgb(62, 47, 36);
 const WARM: Color32 = Color32::from_rgb(227, 215, 193);
 const CREAM: Color32 = Color32::from_rgb(248, 238, 219);
+#[cfg(windows)]
 const MUTEX: *const u16 = if cfg!(feature = "isolated") {
     w!("HoverLibraryRustTrial21")
 } else {
     w!("HoverLibraryInstance")
 };
+#[cfg(windows)]
 unsafe extern "system" fn activate(hwnd: HWND, found: LPARAM) -> i32 {
     unsafe {
         if !GetPropW(hwnd, MUTEX).is_null() && IsWindowVisible(hwnd) != 0 {
@@ -79,9 +87,12 @@ unsafe extern "system" fn activate(hwnd: HWND, found: LPARAM) -> i32 {
     1
 }
 
+#[cfg(windows)]
 static SNAP: [AtomicI32; 9] = [const { AtomicI32::new(-1) }; 9];
+#[cfg(windows)]
 static WAKE: OnceLock<Context> = OnceLock::new();
 
+#[cfg(windows)]
 unsafe extern "system" fn caption(
     hwnd: HWND,
     message: u32,
@@ -253,6 +264,7 @@ struct App {
     levels: [f32; 3],
     origin: Option<Pos2>,
     atlas: usize,
+    system_icons: bool,
     naming: Option<(i64, String, Instant, bool)>,
     fade_area: Option<Rect>,
     revealed: bool,
@@ -301,6 +313,7 @@ impl App {
             levels: [0.; 3],
             origin: None,
             atlas: 0,
+            system_icons: false,
             naming: None,
             fade_area: None,
             shown: HashMap::new(),
@@ -319,9 +332,12 @@ impl App {
         }
     }
 }
-fn main() {
+fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
     let mut args = env::args_os().skip(1);
+    #[cfg(windows)]
     let action = args.next();
+    #[cfg(windows)]
     if action.as_deref() == Some("--apply-release".as_ref()) {
         let version = args.next().and_then(|s| Version::parse(s.to_str()?).ok());
         let token = args.next().and_then(|s| s.to_str()?.parse::<u64>().ok());
@@ -330,13 +346,14 @@ fn main() {
             .is_some_and(|(v, token)| UpdateCheck::install(&v, Some(token)).is_ok());
         std::process::exit(i32::from(!result));
     }
+    #[cfg(windows)]
     if action.as_deref() == Some("--after-update".as_ref()) {
         use sha2::{Digest, Sha256};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         };
         let Some(pid) = args.next().and_then(|s| s.to_str()?.parse::<u32>().ok()) else {
-            return;
+            return Ok(());
         };
         unsafe {
             let parent = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
@@ -344,7 +361,7 @@ fn main() {
                 let status = WaitForSingleObject(parent, 30000);
                 CloseHandle(parent);
                 if status != WAIT_OBJECT_0 {
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -362,12 +379,13 @@ fn main() {
             }
         }
     }
+    #[cfg(windows)]
     let lock = unsafe {
         let mut lock = ptr::null_mut();
         for _ in 0..40 {
             lock = CreateMutexW(ptr::null(), 0, MUTEX);
             if lock.is_null() {
-                return;
+                return Ok(());
             }
             if GetLastError() != ERROR_ALREADY_EXISTS {
                 break;
@@ -377,12 +395,12 @@ fn main() {
             let mut found = false;
             EnumWindows(Some(activate), ptr::addr_of_mut!(found) as isize);
             if found {
-                return;
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         if lock.is_null() {
-            return;
+            return Ok(());
         }
         let _ = SetCurrentProcessExplicitAppUserModelID(if cfg!(feature = "isolated") {
             w!("HoverLibraryRustTrial21")
@@ -392,15 +410,70 @@ fn main() {
         lock
     };
     #[cfg(feature = "isolated")]
-    let home = PathBuf::from(env::args_os().last().expect("Temporary home required"));
-    #[cfg(not(feature = "isolated"))]
+    let home = PathBuf::from(
+        env::args_os()
+            .skip(1)
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("Temporary home required"))?,
+    );
+    #[cfg(all(windows, not(feature = "isolated")))]
     let home = PathBuf::from(env::var_os("APPDATA").expect("APPDATA unavailable")).join(APP_NAME);
+    #[cfg(all(target_os = "macos", not(feature = "isolated")))]
+    let home = env::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Home folder unavailable"))?
+        .join("Library/Application Support")
+        .join(APP_NAME);
+    #[cfg(all(target_os = "linux", not(feature = "isolated")))]
+    let home = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| env::home_dir().map(|dir| dir.join(".local/share")))
+        .ok_or_else(|| anyhow::anyhow!("Home folder unavailable"))?
+        .join(APP_NAME);
+    #[cfg(unix)]
+    let _instance = {
+        #[cfg(target_os = "macos")]
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        use std::{fs::TryLockError, io::Write, os::unix::fs::OpenOptionsExt};
+        fs::create_dir_all(&home)?;
+        let path = home.join("instance.lock");
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        if env::args_os().nth(1).as_deref() == Some("--after-update".as_ref()) {
+            file.lock()?;
+        } else {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    #[cfg(target_os = "macos")]
+                    if let Ok(pid) = fs::read_to_string(&path)
+                        && let Ok(pid) = pid.parse()
+                        && let Some(app) =
+                            NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                    {
+                        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+                    }
+                    return Ok(());
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        file.set_len(0)?;
+        write!(file, "{}", std::process::id())?;
+        file
+    };
     let mut error = String::new();
     let _ = dictionary::CACHE_PATH.set(home.join("dictionary.db"));
     let mut folder = fs::read_to_string(home.join("library.txt"))
         .ok()
         .map(PathBuf::from);
-    #[cfg(not(feature = "isolated"))]
+    #[cfg(all(windows, not(feature = "isolated")))]
     if !home.join("library.txt").exists() {
         folder = home
             .parent()
@@ -462,9 +535,17 @@ fn main() {
         .with_title(title)
         .with_inner_size([width, height])
         .with_min_inner_size([560., 440.])
-        .with_decorations(false)
+        .with_decorations(cfg!(target_os = "macos"))
         .with_maximized(mode == "zoomed")
         .with_fullscreen(mode == "full");
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_titlebar_buttons_shown(false);
+    }
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icon.ico")) {
         viewport = viewport.with_icon(icon);
     }
@@ -479,6 +560,7 @@ fn main() {
         title,
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
             if let Ok(h) = cc.window_handle()
                 && let RawWindowHandle::Win32(h) = h.as_raw()
             {
@@ -557,6 +639,7 @@ fn main() {
                 .get_mut(&FontFamily::Proportional)
                 .unwrap()
                 .insert(0, "Inter".into());
+            #[cfg(windows)]
             if let Some(windows) = env::var_os("WINDIR")
                 && let Some(bytes) = ["SegoeIcons.ttf", "segmdl2.ttf"].iter().find_map(|name| {
                     fs::read(PathBuf::from(&windows).join("Fonts").join(name)).ok()
@@ -569,16 +652,23 @@ fn main() {
                     .families
                     .insert(FontFamily::Name("Icons".into()), vec!["Icons".into()]);
             }
-            for (key, file) in [
-                ("Georgia", "georgia.ttf"),
-                ("GeorgiaBold", "georgiab.ttf"),
-                ("ArialItalic", "ariali.ttf"),
-                ("ArialBold", "arialbd.ttf"),
+            for (key, win, mac) in [
+                ("Georgia", "georgia.ttf", "Georgia.ttf"),
+                ("GeorgiaBold", "georgiab.ttf", "Georgia Bold.ttf"),
+                ("ArialItalic", "ariali.ttf", "Arial Italic.ttf"),
+                ("ArialBold", "arialbd.ttf", "Arial Bold.ttf"),
             ] {
                 let mut family = fonts.families[&FontFamily::Proportional].clone();
-                if let Some(bytes) = env::var_os("WINDIR")
-                    .and_then(|dir| fs::read(PathBuf::from(dir).join("Fonts").join(file)).ok())
-                {
+                let bytes = if cfg!(target_os = "linux") {
+                    fs::read(PathBuf::from("/usr/share/fonts/truetype/msttcorefonts").join(win))
+                        .ok()
+                } else if cfg!(target_os = "macos") {
+                    fs::read(PathBuf::from("/System/Library/Fonts/Supplemental").join(mac)).ok()
+                } else {
+                    env::var_os("WINDIR")
+                        .and_then(|dir| fs::read(PathBuf::from(dir).join("Fonts").join(win)).ok())
+                };
+                if let Some(bytes) = bytes {
                     fonts
                         .font_data
                         .insert(key.into(), FontData::from_owned(bytes).into());
@@ -586,6 +676,8 @@ fn main() {
                 }
                 fonts.families.insert(FontFamily::Name(key.into()), family);
             }
+            let mut app = App::new(home, lib, look, dialog, error);
+            app.system_icons = fonts.font_data.contains_key("Icons");
             ctx.set_fonts(fonts);
             ctx.options_mut(|o| o.zoom_with_keyboard = false);
             ctx.set_theme(Theme::Light);
@@ -605,9 +697,10 @@ fn main() {
                     s.text_styles.insert(style, FontId::proportional(15.));
                 }
             });
-            Ok(Box::new(App::new(home, lib, look, dialog, error)))
+            Ok(Box::new(app))
         }),
     );
+    #[cfg(windows)]
     unsafe {
         CloseHandle(lock);
     }
@@ -618,6 +711,7 @@ fn main() {
             .set_level(rfd::MessageLevel::Error)
             .show();
     }
+    Ok(())
 }
 
 impl eframe::App for App {
@@ -712,6 +806,9 @@ impl eframe::App for App {
         }
         #[cfg(feature = "isolated")]
         if self.home.join("smoke").exists() {
+            if self.home.join("stop").is_file() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
             if self.home.join("capture").is_file() {
                 let _ = fs::remove_file(self.home.join("capture"));
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
@@ -738,11 +835,20 @@ impl eframe::App for App {
             });
             ctx.request_repaint_after(Duration::from_millis(75));
         }
-        let mut animations = 1i32;
-        unsafe {
-            SystemParametersInfoW(0x1042, 0, ptr::addr_of_mut!(animations).cast(), 0);
-        }
-        let animate = animations != 0;
+        #[cfg(windows)]
+        let animate = {
+            let mut animations = 1i32;
+            unsafe {
+                SystemParametersInfoW(0x1042, 0, ptr::addr_of_mut!(animations).cast(), 0);
+            }
+            animations != 0
+        };
+        #[cfg(target_os = "macos")]
+        let animate = cfg!(test)
+            || !objc2_app_kit::NSWorkspace::sharedWorkspace()
+                .accessibilityDisplayShouldReduceMotion();
+        #[cfg(target_os = "linux")]
+        let animate = true;
         if let Some(rx) = &self.installing {
             match rx.try_recv() {
                 Ok(Ok(())) => {
@@ -771,7 +877,17 @@ impl eframe::App for App {
             && self.installing.is_none();
         let screen = ctx.screen_rect();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        #[cfg(not(target_os = "macos"))]
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        #[cfg(target_os = "macos")]
+        let maximized = if let Ok(handle) = frame.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+            view.window().is_some_and(|w| w.isZoomed())
+        } else {
+            false
+        };
         let focused = ctx.input(|i| i.focused);
         let span = self.tick.elapsed().as_secs_f32().clamp(0.001, 0.04);
         self.tick = Instant::now();
@@ -852,17 +968,25 @@ impl eframe::App for App {
                 ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
                 _ => CursorIcon::ResizeNeSw,
             });
+            #[cfg(not(target_os = "macos"))]
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
             }
         }
         let mut caption = None;
         let mut moving = false;
-        SNAP[3].store(0, Relaxed);
-        SNAP[6].store(i32::from(full), Relaxed);
-        let snapped = SNAP[8].swap(-1, Relaxed);
-        let snap_hover = SNAP[7].load(Relaxed);
-        let snap_held = SNAP[5].load(Relaxed);
+        #[cfg(windows)]
+        let (snapped, snap_hover, snap_held) = {
+            SNAP[3].store(0, Relaxed);
+            SNAP[6].store(i32::from(full), Relaxed);
+            (
+                SNAP[8].swap(-1, Relaxed),
+                SNAP[7].load(Relaxed),
+                SNAP[5].load(Relaxed),
+            )
+        };
+        #[cfg(unix)]
+        let (snapped, snap_hover, snap_held) = (-1, -1, -1);
         let mut drifts: Vec<(LayerId, usize, usize, Vec2)> = vec![];
         let atlas = ctx.fonts(|f| f.texture_atlas());
         if std::sync::Arc::as_ptr(&atlas) as usize != self.atlas {
@@ -871,6 +995,7 @@ impl eframe::App for App {
             let width = atlas.size()[0];
             atlas.allocate((width, 1));
         }
+        let icons = self.system_icons;
         let mut controls =
             |ui: &mut Ui, area: Rect, ink: Color32, levels: &mut [f32; 3], live: bool| {
                 let lettering = FontId::new(10., FontFamily::Name("Icons".into()));
@@ -944,17 +1069,59 @@ impl eframe::App for App {
                             if hovered || focused { 255 } else { 110 },
                         )
                     };
-                    p.text(
-                        cell.center(),
-                        Align2::CENTER_CENTER,
-                        glyph,
-                        lettering.clone(),
-                        color,
-                    );
+                    let c = cell.center();
+                    let line = Stroke::new(1f32, color);
+                    if icons {
+                        p.text(c, Align2::CENTER_CENTER, glyph, lettering.clone(), color);
+                    } else if index == 0 {
+                        p.line_segment([c - vec2(5., 0.), c + vec2(5., 0.)], line);
+                    } else if index == 2 {
+                        for d in [vec2(5., 5.), vec2(5., -5.)] {
+                            p.line_segment([c - d, c + d], line);
+                        }
+                    } else if full {
+                        for sign in [-1., 1.] {
+                            let corner = c + vec2(1., -1.) * sign;
+                            p.line_segment([corner, c + vec2(5., -5.) * sign], line);
+                            p.add(Shape::line(
+                                vec![
+                                    corner + vec2(0., -4.) * sign,
+                                    corner,
+                                    corner + vec2(4., 0.) * sign,
+                                ],
+                                line,
+                            ));
+                        }
+                    } else if maximized {
+                        p.rect_stroke(
+                            Rect::from_center_size(c + vec2(-1., 1.), Vec2::splat(8.)),
+                            1.,
+                            line,
+                            StrokeKind::Middle,
+                        );
+                        p.add(Shape::line(
+                            vec![
+                                c + vec2(-3., -3.),
+                                c + vec2(-3., -5.),
+                                c + vec2(5., -5.),
+                                c + vec2(5., 3.),
+                                c + vec2(3., 3.),
+                            ],
+                            line,
+                        ));
+                    } else {
+                        p.rect_stroke(
+                            Rect::from_center_size(c, Vec2::splat(10.)),
+                            1.,
+                            line,
+                            StrokeKind::Middle,
+                        );
+                    }
                     if tap(cell) && edge_zone.is_none() && live || live && snapped == index as i32 {
                         caption = Some(index);
                     }
                 }
+                #[cfg(windows)]
                 if live && active {
                     let ratio = ui.ctx().pixels_per_point();
                     SNAP[0].store((area.left() * ratio).round() as i32, Relaxed);
@@ -984,10 +1151,9 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
         if closing && let Some(lib) = &mut self.lib {
-            let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             let mode = if full {
                 "full"
-            } else if max {
+            } else if maximized {
                 "zoomed"
             } else {
                 "normal"
@@ -1055,7 +1221,7 @@ impl eframe::App for App {
                                 back = true;
                             }
                         }
-                        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Comma)) {
+                        if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Comma)) {
                             reader.panel = !reader.panel;
                         }
                     }
@@ -1233,7 +1399,7 @@ impl eframe::App for App {
                                         label,
                                         ink,
                                     );
-                                } else {
+                                } else if icons {
                                     ui.painter().text(
                                         place.center(),
                                         Align2::CENTER_CENTER,
@@ -1244,6 +1410,20 @@ impl eframe::App for App {
                                         ),
                                         ink,
                                     );
+                                } else if name == "appearance" {
+                                    let center = place.center();
+                                    let rim = (0..32).map(|i| {
+                                        let angle = (i as f32 - 0.5) * std::f32::consts::TAU / 32.;
+                                        center + Vec2::angled(angle) * if i % 4 < 2 { 7.5 } else { 5.8 }
+                                    }).collect();
+                                    ui.painter().add(Shape::closed_line(rim, Stroke::new(1.2f32, ink)));
+                                    ui.painter().circle_stroke(center, 2.6, Stroke::new(1.2f32, ink));
+                                } else {
+                                    for sign in [-1., 1.] {
+                                        let corner = place.center() + vec2(6., -6.) * sign;
+                                        ui.painter().line_segment([place.center(), corner], Stroke::new(1.3f32, ink));
+                                        ui.painter().add(Shape::line(vec![corner - vec2(5., 0.) * sign, corner, corner + vec2(0., 5.) * sign], Stroke::new(1.3f32, ink)));
+                                    }
                                 }
                                 if tap(response.rect) && active && edge_zone.is_none() && live {
                                     match name {
@@ -1975,8 +2155,15 @@ impl eframe::App for App {
                         let ink = Color32::from_rgb(116, 71, 44);
                         let text = p.layout_no_wrap(check_label.to_owned(), lettering, ink);
                         let start = place.center().x - (text.size().x + 22.) / 2.;
-                        p.text(pos2(start + 7., y), Align2::CENTER_CENTER, "\u{E72C}",
-                            FontId::new(14., FontFamily::Name("Icons".into())), ink);
+                        let center = pos2(start + 7., y);
+                        if icons {
+                            p.text(center, Align2::CENTER_CENTER, "\u{E72C}",
+                                FontId::new(14., FontFamily::Name("Icons".into())), ink);
+                        } else {
+                            let arc = (0..=28).map(|i| center + Vec2::angled(0.15 + i as f32 * 0.19) * 6.).collect();
+                            p.add(Shape::line(arc, Stroke::new(1.3f32, ink)));
+                            p.add(Shape::line(vec![center + vec2(0., -4.), center + vec2(4.5, -4.), center + vec2(4.5, -8.)], Stroke::new(1.3f32, ink)));
+                        }
                         p.galley(pos2(start + 22., y - text.size().y / 2.), text, ink);
                     } else if name == "update" {
                         if let Some(version) = available {
@@ -3106,7 +3293,7 @@ impl eframe::App for App {
             self.update_notice = None;
             let _ = std::thread::Builder::new().spawn(move || {
                 let check = UpdateCheck::check(&home, || {
-                    if cfg!(test) {
+                    if cfg!(any(test, all(unix, feature = "isolated"))) {
                         return None;
                     }
                     let url = "https://api.github.com/repos/AidarSource/hoverlibrary-ebook-reader/releases/latest";
@@ -3622,18 +3809,38 @@ impl eframe::App for App {
             if let Some(id) = open {
                 match Reader::open(lib, id) {
                     Ok(reader) => {
-                        if let Some(windows) = env::var_os("WINDIR") {
-                            for (name, range) in [
+                        #[cfg(windows)]
+                        let font_dir =
+                            env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"));
+                        #[cfg(target_os = "macos")]
+                        let font_dir = Some(PathBuf::from("/System/Library/Fonts"));
+                        #[cfg(target_os = "linux")]
+                        let font_dir = Some(PathBuf::from("/usr/share/fonts/opentype/noto"));
+                        if let Some(font_dir) = font_dir {
+                            #[cfg(windows)]
+                            let fonts = [
                                 ("YuGothR.ttc", '\u{3040}'..='\u{30ff}'),
                                 ("msyh.ttc", '\u{3400}'..='\u{9fff}'),
                                 ("malgun.ttf", '\u{ac00}'..='\u{d7af}'),
-                            ] {
+                            ];
+                            #[cfg(target_os = "macos")]
+                            let fonts = [
+                                ("ヒラギノ角ゴシック W3.ttc", '\u{3040}'..='\u{30ff}'),
+                                ("PingFang.ttc", '\u{3400}'..='\u{9fff}'),
+                                ("AppleSDGothicNeo.ttc", '\u{ac00}'..='\u{d7af}'),
+                            ];
+                            #[cfg(target_os = "linux")]
+                            let fonts = [
+                                ("NotoSansCJK-Regular.ttc", '\u{3040}'..='\u{30ff}'),
+                                ("NotoSansCJK-Regular.ttc", '\u{3400}'..='\u{9fff}'),
+                                ("NotoSansCJK-Regular.ttc", '\u{ac00}'..='\u{d7af}'),
+                            ];
+                            for (name, range) in fonts {
                                 if reader.src.chars().any(|c| range.contains(&c))
                                     && !ctx.fonts(|f| {
                                         f.lock().fonts.definitions().font_data.contains_key(name)
                                     })
-                                    && let Ok(bytes) =
-                                        fs::read(PathBuf::from(&windows).join("Fonts").join(name))
+                                    && let Ok(bytes) = fs::read(font_dir.join(name))
                                 {
                                     let families = ["Regular", "Bold", "Italic", "BoldItalic"]
                                         .into_iter()
@@ -3649,6 +3856,8 @@ impl eframe::App for App {
                                         FontData::from_owned(bytes),
                                         families,
                                     ));
+                                    #[cfg(target_os = "linux")]
+                                    break;
                                 }
                             }
                         }

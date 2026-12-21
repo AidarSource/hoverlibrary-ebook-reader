@@ -8,12 +8,16 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{Read, Write},
+};
+#[cfg(windows)]
+use std::{
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr,
 };
+#[cfg(windows)]
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -27,6 +31,13 @@ use windows_sys::{
     core::w,
 };
 
+#[cfg(windows)]
+const PACKAGE: &str = "HoverLibrary-Portable.zip";
+#[cfg(target_os = "macos")]
+const PACKAGE: &str = "HoverLibrary-macOS.zip";
+#[cfg(target_os = "linux")]
+const PACKAGE: &str = "HoverLibrary-Linux-x86_64.zip";
+
 pub struct SignedRelease(pub Vec<u8>);
 
 impl SignedRelease {
@@ -37,26 +48,135 @@ impl SignedRelease {
         key: &VerifyingKey,
     ) -> Result<Self> {
         ensure!(
-            version.pre.is_empty() && version.cmp_precedence(&Version::parse(VERSION)?).is_gt(),
+            version.pre.is_empty()
+                && version.build.is_empty()
+                && version.cmp_precedence(&Version::parse(VERSION)?).is_gt(),
             "Expected a newer stable release."
         );
-        let message = format!(
-            "HoverLibrary-Portable.zip\nv{version}\n{:x}\n",
-            Sha256::digest(&archive)
-        );
+        let message = format!("{PACKAGE}\nv{version}\n{:x}\n", Sha256::digest(&archive));
         let signature = Signature::from_slice(signature)
             .map_err(|_| anyhow::anyhow!("Invalid update signature."))?;
         key.verify_strict(message.as_bytes(), &signature)
             .map_err(|_| anyhow::anyhow!("Couldn’t verify the update signature."))?;
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))?;
-        let entry = zip.by_name("HoverLibrary/HoverLibrary.exe")?;
-        let mut bytes = Vec::new();
-        entry.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.starts_with(b"MZ") && bytes.len() <= 64 * 1024 * 1024,
-            "Invalid update package."
-        );
-        Ok(Self(bytes))
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self(archive))
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))?;
+            #[cfg(windows)]
+            let (path, magic) = ("HoverLibrary/HoverLibrary.exe", b"MZ".as_slice());
+            #[cfg(target_os = "linux")]
+            let (path, magic) = ("HoverLibrary/HoverLibrary", b"\x7fELF\x02\x01".as_slice());
+            let entry = zip.by_name(path)?;
+            let mut bytes = Vec::new();
+            entry.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.starts_with(magic) && bytes.len() <= 64 * 1024 * 1024,
+                "Invalid update package."
+            );
+            Ok(Self(bytes))
+        }
+    }
+
+    fn download(version: &Version) -> Result<Self> {
+        #[cfg(feature = "isolated")]
+        let (signature, archive) = {
+            let dir = std::path::PathBuf::from(
+                env::var_os("HOVERLIBRARY_TRIAL_RELEASE")
+                    .context("No isolated release fixture.")?,
+            );
+            (
+                fs::read(dir.join(format!("{PACKAGE}.sig")))?,
+                fs::read(dir.join(PACKAGE))?,
+            )
+        };
+        #[cfg(not(feature = "isolated"))]
+        let (signature, archive) = {
+            let url = format!(
+                "https://github.com/AidarSource/hoverlibrary-ebook-reader/releases/download/v{version}/{PACKAGE}"
+            );
+            let signature = CLIENT
+                .get(format!("{url}.sig"))
+                .header("User-Agent", "HoverLibrary")
+                .call()
+                .context("Couldn’t download the release signature.")?
+                .body_mut()
+                .with_config()
+                .limit(64)
+                .read_to_vec()?;
+            let archive = CLIENT
+                .get(url)
+                .header("User-Agent", "HoverLibrary")
+                .config()
+                .timeout_global(Some(std::time::Duration::from_secs(120)))
+                .build()
+                .call()
+                .context("Couldn’t download the update.")?
+                .body_mut()
+                .with_config()
+                .limit(64 * 1024 * 1024)
+                .read_to_vec()?;
+            (signature, archive)
+        };
+        let key = VerifyingKey::from_public_key_pem(include_str!("release-public.pem"))
+            .map_err(|_| anyhow::anyhow!("Invalid release verification key."))?;
+        Self::new(version, archive, &signature, &key)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub struct MacUpdate {
+    pub stage: tempfile::TempDir,
+    pub bundle: std::path::PathBuf,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacUpdate {
+    pub fn new(parent: &std::path::Path, release: SignedRelease) -> Result<Self> {
+        let stage = tempfile::tempdir_in(parent)
+            .context("Move HoverLibrary to a writable folder and try again.")?;
+        let bundle = stage.path().join("HoverLibrary.app");
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(release.0))?;
+        let mut remaining = 96 * 1024 * 1024u64;
+        for name in [
+            "Info.plist",
+            "MacOS/HoverLibrary",
+            "Resources/HoverLibrary.icns",
+            "Resources/Inter-OFL.txt",
+            "Resources/OpenSans-OFL.txt",
+            "_CodeSignature/CodeResources",
+            "CodeResources",
+        ] {
+            let entry = match zip.by_name(&format!("HoverLibrary.app/Contents/{name}")) {
+                Err(zip::result::ZipError::FileNotFound) if name == "CodeResources" => continue,
+                result => result?,
+            };
+            ensure!(
+                entry.is_file()
+                    && !entry.is_symlink()
+                    && entry.size() > 0
+                    && entry.size() <= remaining,
+                "Invalid macOS update."
+            );
+            let target = bundle.join("Contents").join(name);
+            fs::create_dir_all(target.parent().context("Missing bundle folder")?)?;
+            let mut file = fs::File::create_new(target)?;
+            let size = entry.size();
+            ensure!(
+                std::io::copy(&mut entry.take(size + 1), &mut file)? == size,
+                "Invalid macOS file size."
+            );
+            remaining -= size;
+            #[cfg(target_os = "macos")]
+            if name == "MacOS/HoverLibrary" {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o755))?;
+            }
+            file.sync_all()?;
+        }
+        Ok(Self { stage, bundle })
     }
 }
 
@@ -78,6 +198,16 @@ impl UpdateCheck {
                 return None;
             }
             let tag = data["tag_name"].as_str()?.strip_prefix('v')?;
+            #[cfg(unix)]
+            if let Some(assets) = data["assets"].as_array()
+                && ![PACKAGE, &format!("{PACKAGE}.sig")].iter().all(|name| {
+                    assets
+                        .iter()
+                        .any(|asset| asset["name"].as_str() == Some(*name))
+                })
+            {
+                return None;
+            }
             Version::parse(tag)
                 .ok()
                 .filter(|v| v.pre.is_empty() && v.build.is_empty())
@@ -108,6 +238,111 @@ impl UpdateCheck {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn install(version: &Version, _: Option<u64>) -> Result<()> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, process::Command};
+        let exe = env::current_exe()?.canonicalize()?;
+        let app = exe.ancestors().nth(3).context("Missing app bundle.")?;
+        ensure!(
+            app.extension().is_some_and(|s| s == "app")
+                && exe == app.join("Contents/MacOS/HoverLibrary")
+                && app.join("Contents/Info.plist").is_file(),
+            "Run the packaged HoverLibrary.app to install updates."
+        );
+        let parent = app.parent().context("Missing application folder.")?;
+        let update = MacUpdate::new(parent, SignedRelease::download(version)?)?;
+        let contents = update.bundle.join("Contents");
+        ensure!(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--all-architectures"])
+                .arg(&update.bundle)
+                .status()?
+                .success(),
+            "macOS couldn’t verify the application."
+        );
+        for (field, value) in [
+            (
+                "CFBundleIdentifier",
+                "com.aidarsource.HoverLibrary".to_owned(),
+            ),
+            ("CFBundleShortVersionString", version.to_string()),
+        ] {
+            let output = Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", &format!("Print :{field}")])
+                .arg(contents.join("Info.plist"))
+                .output()?;
+            ensure!(
+                output.status.success() && std::str::from_utf8(&output.stdout)?.trim() == value,
+                "Unexpected application or version."
+            );
+        }
+        let old = CString::new(app.as_os_str().as_bytes())?;
+        let new = CString::new(update.bundle.as_os_str().as_bytes())?;
+        if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_SWAP) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Couldn’t replace HoverLibrary in this folder.");
+        }
+        let mut command = Command::new(exe);
+        command.arg("--after-update");
+        #[cfg(feature = "isolated")]
+        if let Some(home) = env::args_os().last() {
+            command.arg(home);
+        }
+        if command.spawn().is_err() {
+            if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_SWAP) } != 0 {
+                bail!(
+                    "Restart failed. The previous app is in {}.",
+                    update.stage.keep().display()
+                );
+            }
+            bail!("Couldn’t launch the update. The previous version was restored.");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn install(version: &Version, _: Option<u64>) -> Result<()> {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+        ensure!(
+            cfg!(target_arch = "x86_64"),
+            "Updates require x86-64 Linux."
+        );
+        let exe = env::current_exe()?.canonicalize()?;
+        let folder = exe.parent().context("Missing application folder.")?;
+        let stage = tempfile::tempdir_in(folder)
+            .context("Move HoverLibrary to a writable folder and try again.")?;
+        let new = stage.path().join("HoverLibrary");
+        let old = stage.path().join("previous");
+        let release = SignedRelease::download(version)?;
+        {
+            let mut file = fs::File::create_new(&new)?;
+            file.write_all(&release.0)?;
+            file.set_permissions(fs::Permissions::from_mode(
+                fs::metadata(&exe)?.permissions().mode() & 0o777,
+            ))?;
+            file.sync_all()?;
+        }
+        fs::hard_link(&exe, &old)?;
+        fs::rename(&new, &exe)?;
+        let mut command = Command::new(&exe);
+        command.arg("--after-update");
+        #[cfg(feature = "isolated")]
+        if let Some(home) = env::args_os().last() {
+            command.arg(home);
+        }
+        if command.spawn().is_err() {
+            if fs::rename(&old, &exe).is_err() {
+                bail!(
+                    "Restart failed. The previous app is in {}.",
+                    stage.keep().display()
+                );
+            }
+            bail!("Couldn’t launch the update. The previous version was restored.");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     pub fn install(version: &Version, handoff: Option<u64>) -> Result<()> {
         ensure!(
             version.pre.is_empty()
@@ -184,48 +419,7 @@ impl UpdateCheck {
             }
         }
         if let Some(mut file) = stage {
-            #[cfg(feature = "isolated")]
-            let (signature, archive) = {
-                let dir = std::path::PathBuf::from(
-                    env::var_os("HOVERLIBRARY_TRIAL_RELEASE")
-                        .context("No isolated release fixture.")?,
-                );
-                (
-                    fs::read(dir.join("HoverLibrary-Portable.zip.sig"))?,
-                    fs::read(dir.join("HoverLibrary-Portable.zip"))?,
-                )
-            };
-            #[cfg(not(feature = "isolated"))]
-            let (signature, archive) = {
-                let url = format!(
-                    "https://github.com/AidarSource/hoverlibrary-ebook-reader/releases/download/v{version}/HoverLibrary-Portable.zip"
-                );
-                let signature = CLIENT
-                    .get(format!("{url}.sig"))
-                    .header("User-Agent", "HoverLibrary")
-                    .call()
-                    .context("Couldn’t download the release signature.")?
-                    .body_mut()
-                    .with_config()
-                    .limit(64)
-                    .read_to_vec()?;
-                let archive = CLIENT
-                    .get(url)
-                    .header("User-Agent", "HoverLibrary")
-                    .config()
-                    .timeout_global(Some(std::time::Duration::from_secs(120)))
-                    .build()
-                    .call()
-                    .context("Couldn’t download the update.")?
-                    .body_mut()
-                    .with_config()
-                    .limit(64 * 1024 * 1024)
-                    .read_to_vec()?;
-                (signature, archive)
-            };
-            let key = VerifyingKey::from_public_key_pem(include_str!("release-public.pem"))
-                .map_err(|_| anyhow::anyhow!("Invalid release verification key."))?;
-            let release = SignedRelease::new(version, archive, &signature, &key)?;
+            let release = SignedRelease::download(version)?;
             file.write_all(&release.0)?;
             file.as_file().sync_all()?;
             let staged = file.into_temp_path();

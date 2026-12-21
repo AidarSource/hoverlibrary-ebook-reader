@@ -8,7 +8,13 @@ if (!$version -or ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne
 }
 $message = [IO.Path]::GetTempFileName()
 try {
-    foreach ($name in 'HoverLibrary-Portable.zip', 'HoverLibrary-Setup.exe') {
+    $packages = @('HoverLibrary-Portable.zip', 'HoverLibrary-Setup.exe')
+    foreach ($archive in 'HoverLibrary-macOS.zip', 'HoverLibrary-Linux-x86_64.zip') {
+        if (Test-Path -LiteralPath "$root/dist/$archive") {
+            $packages += $archive
+        }
+    }
+    foreach ($name in $packages) {
         $asset = Join-Path "$root/dist" $name
         $digest = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
         [IO.File]::WriteAllText($message, "$name`nv$version`n$digest`n", [Text.UTF8Encoding]::new($false))

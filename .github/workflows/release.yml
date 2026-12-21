@@ -1,6 +1,9 @@
-name: Windows release
+name: Desktop builds
 on:
+  pull_request:
+    branches: [master]
   push:
+    branches: [master]
     tags: ['v*']
   workflow_dispatch:
 
@@ -8,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  windows:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
@@ -25,9 +28,65 @@ jobs:
             dist/HoverLibrary-Setup.exe
             dist/HoverLibrary-Portable.zip
 
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            args: ""
+          - os: macos-15-intel
+            args: --test-only
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - run: rustup component add rustfmt clippy
+      - run: bash packaging/macos.sh ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-${{ matrix.os }}
+          path: target/screenshots/*.png
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'macos-15'
+        with:
+          name: macos-universal
+          if-no-files-found: error
+          path: dist/HoverLibrary-macOS.zip
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - run: rustup component add rustfmt clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libgl1-mesa-dev libgl1-mesa-dri \
+            libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxi-dev libxcursor1 libxrandr2 \
+            libxinerama1 libwayland-dev python3-yaml xauth xvfb zip
+      - run: /usr/bin/python3 packaging/test-workflow.py
+      - run: bash packaging/linux.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-linux
+          path: target/screenshots/*.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          if-no-files-found: error
+          path: dist/HoverLibrary-Linux-x86_64.zip
+
   publish:
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: build
+    if: "!cancelled() && needs.windows.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')"
+    needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -42,7 +101,17 @@ jobs:
         with:
           name: windows-x64
           path: dist
-      - name: Sign and verify both packages
+      - uses: actions/download-artifact@v4
+        if: needs.macos.result == 'success'
+        with:
+          name: macos-universal
+          path: dist
+      - uses: actions/download-artifact@v4
+        if: needs.linux.result == 'success'
+        with:
+          name: linux-x64
+          path: dist
+      - name: Sign and verify release packages
         env:
           SIGNING_KEY: ${{ secrets.HOVERLIBRARY_SIGNING_KEY }}
         shell: bash
@@ -58,4 +127,11 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/HoverLibrary-Setup.exe dist/HoverLibrary-Portable.zip dist/HoverLibrary-Setup.exe.sig dist/HoverLibrary-Portable.zip.sig --verify-tag --generate-notes
+        run: |
+          assets=(dist/HoverLibrary-Setup.exe dist/HoverLibrary-Portable.zip)
+          for archive in dist/HoverLibrary-macOS.zip dist/HoverLibrary-Linux-x86_64.zip; do
+            if [[ -f "$archive" ]]; then
+              assets+=("$archive")
+            fi
+          done
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" "${assets[@]/%/.sig}" --verify-tag --generate-notes

@@ -49,10 +49,13 @@ impl OutlineBuilder for Contours {
 }
 
 fn main() {
-    winresource::WindowsResource::new()
-        .set_icon("icon.ico")
-        .compile()
-        .unwrap();
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        winresource::WindowsResource::new()
+            .set_icon("icon.ico")
+            .compile()
+            .unwrap();
+        println!("cargo:rerun-if-changed=icon.ico");
+    }
     println!("cargo:rerun-if-changed=fonts/Inter.ttf");
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
