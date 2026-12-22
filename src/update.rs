@@ -23,7 +23,8 @@ use windows_sys::{
         Foundation::*,
         Storage::FileSystem::*,
         System::Threading::{
-            CreateEventW, EVENT_MODIFY_STATE, GetExitCodeProcess, INFINITE, OpenEventW,
+            CreateEventW, CreateSemaphoreW, EVENT_MODIFY_STATE, GetExitCodeProcess, INFINITE,
+            OpenEventW, OpenSemaphoreW, ReleaseSemaphore, SEMAPHORE_MODIFY_STATE,
             SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
         },
         UI::Shell::*,
@@ -32,20 +33,24 @@ use windows_sys::{
 };
 
 #[cfg(windows)]
-const PACKAGE: &str = "HoverLibrary-Portable.zip";
+pub const PACKAGE: &str = "HoverLibrary-Windows-Portable.zip";
 #[cfg(target_os = "macos")]
-const PACKAGE: &str = "HoverLibrary-macOS.zip";
+pub const PACKAGE: &str = "HoverLibrary-macOS.zip";
 #[cfg(target_os = "linux")]
-const PACKAGE: &str = "HoverLibrary-Linux-x86_64.zip";
+pub const PACKAGE: &str = "HoverLibrary-Linux-x86_64.zip";
+
+const STOPPED: &str = "The download stopped. Check your connection and try again.";
 
 pub struct SignedRelease(pub Vec<u8>);
 
 impl SignedRelease {
     pub fn new(
         version: &Version,
-        archive: Vec<u8>,
+        mut source: impl Read,
+        total: u64,
         signature: &[u8],
         key: &VerifyingKey,
+        report: &dyn Fn(u32),
     ) -> Result<Self> {
         ensure!(
             version.pre.is_empty()
@@ -53,6 +58,14 @@ impl SignedRelease {
                 && version.cmp_precedence(&Version::parse(VERSION)?).is_gt(),
             "Expected a newer stable release."
         );
+        let mut archive = Vec::new();
+        loop {
+            report(1 + (archive.len() as u64 * 89 / total.max(1)).min(89) as u32);
+            let mut chunk = source.by_ref().take(32 * 1024);
+            if chunk.read_to_end(&mut archive).context(STOPPED)? == 0 {
+                break;
+            }
+        }
         let message = format!("{PACKAGE}\nv{version}\n{:x}\n", Sha256::digest(&archive));
         let signature = Signature::from_slice(signature)
             .map_err(|_| anyhow::anyhow!("Invalid update signature."))?;
@@ -80,49 +93,58 @@ impl SignedRelease {
         }
     }
 
-    fn download(version: &Version) -> Result<Self> {
+    fn download(version: &Version, report: &dyn Fn(u32)) -> Result<Self> {
         #[cfg(feature = "isolated")]
-        let (signature, archive) = {
+        let (signature, total, source) = {
             let dir = std::path::PathBuf::from(
                 env::var_os("HOVERLIBRARY_TRIAL_RELEASE")
                     .context("No isolated release fixture.")?,
             );
+            let archive = fs::File::open(dir.join(PACKAGE))?;
             (
                 fs::read(dir.join(format!("{PACKAGE}.sig")))?,
-                fs::read(dir.join(PACKAGE))?,
+                archive.metadata()?.len(),
+                archive,
             )
         };
         #[cfg(not(feature = "isolated"))]
-        let (signature, archive) = {
+        let (signature, total, source) = {
             let url = format!(
                 "https://github.com/AidarSource/hoverlibrary-ebook-reader/releases/download/v{version}/{PACKAGE}"
             );
             let signature = CLIENT
                 .get(format!("{url}.sig"))
                 .header("User-Agent", "HoverLibrary")
+                .config()
+                .timeout_global(Some(std::time::Duration::from_secs(30)))
+                .build()
                 .call()
-                .context("Couldn’t download the release signature.")?
+                .context(STOPPED)?
                 .body_mut()
                 .with_config()
                 .limit(64)
-                .read_to_vec()?;
-            let archive = CLIENT
+                .read_to_vec()
+                .context(STOPPED)?;
+            let body = CLIENT
                 .get(url)
                 .header("User-Agent", "HoverLibrary")
                 .config()
-                .timeout_global(Some(std::time::Duration::from_secs(120)))
+                .timeout_global(Some(std::time::Duration::from_secs(600)))
+                .timeout_per_read(Some(std::time::Duration::from_secs(30)))
                 .build()
                 .call()
-                .context("Couldn’t download the update.")?
-                .body_mut()
-                .with_config()
-                .limit(64 * 1024 * 1024)
-                .read_to_vec()?;
-            (signature, archive)
+                .context(STOPPED)?
+                .into_body();
+            let limit = 64 * 1024 * 1024;
+            (
+                signature,
+                body.content_length().unwrap_or(limit),
+                body.into_with_config().limit(limit).reader(),
+            )
         };
         let key = VerifyingKey::from_public_key_pem(include_str!("release-public.pem"))
             .map_err(|_| anyhow::anyhow!("Invalid release verification key."))?;
-        Self::new(version, archive, &signature, &key)
+        Self::new(version, source, total, &signature, &key, report)
     }
 }
 
@@ -182,37 +204,44 @@ impl MacUpdate {
 
 pub struct UpdateCheck {
     pub available: Option<Version>,
-    pub failed: bool,
+    pub failed: Option<&'static str>,
 }
 
 impl UpdateCheck {
-    pub fn check(home: &std::path::Path, fetch: impl FnOnce() -> Option<String>) -> Self {
+    pub fn check(
+        home: &std::path::Path,
+        fetch: impl FnOnce() -> Result<String, &'static str>,
+    ) -> Self {
         let path = home.join("updates.txt");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let release = fetch().and_then(|body| {
+        let body = fetch();
+        let reason = body.as_ref().err().copied().unwrap_or("Couldn’t check");
+        let release = body.ok().and_then(|body| {
             let data: serde_json::Value = serde_json::from_str(&body).ok()?;
             if data["draft"] != false || data["prerelease"] != false {
                 return None;
             }
             let tag = data["tag_name"].as_str()?.strip_prefix('v')?;
-            #[cfg(unix)]
-            if let Some(assets) = data["assets"].as_array()
-                && ![PACKAGE, &format!("{PACKAGE}.sig")].iter().all(|name| {
+            let version = Version::parse(tag)
+                .ok()
+                .filter(|v| v.pre.is_empty() && v.build.is_empty())?;
+            let ready = data["assets"].as_array().is_none_or(|assets| {
+                [PACKAGE, &format!("{PACKAGE}.sig")].iter().all(|name| {
                     assets
                         .iter()
                         .any(|asset| asset["name"].as_str() == Some(*name))
                 })
-            {
-                return None;
+            });
+            if ready {
+                Some(version)
+            } else {
+                Version::parse(VERSION).ok()
             }
-            Version::parse(tag)
-                .ok()
-                .filter(|v| v.pre.is_empty() && v.build.is_empty())
         });
-        let failed = release.is_none();
+        let failed = release.is_none().then_some(reason);
         let latest = if let Some(version) = release {
             if fs::create_dir_all(home).is_ok()
                 && let Ok(mut file) = tempfile::NamedTempFile::new_in(home)
@@ -239,7 +268,7 @@ impl UpdateCheck {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn install(version: &Version, _: Option<u64>) -> Result<()> {
+    pub fn install(version: &Version, _: Option<u64>, report: &dyn Fn(u32)) -> Result<()> {
         use std::{ffi::CString, os::unix::ffi::OsStrExt, process::Command};
         let exe = env::current_exe()?.canonicalize()?;
         let app = exe.ancestors().nth(3).context("Missing app bundle.")?;
@@ -250,7 +279,10 @@ impl UpdateCheck {
             "Run the packaged HoverLibrary.app to install updates."
         );
         let parent = app.parent().context("Missing application folder.")?;
-        let update = MacUpdate::new(parent, SignedRelease::download(version)?)?;
+        let release = SignedRelease::download(version, report)?;
+        report(92);
+        let update = MacUpdate::new(parent, release)?;
+        report(95);
         let contents = update.bundle.join("Contents");
         ensure!(
             Command::new("/usr/bin/codesign")
@@ -276,12 +308,14 @@ impl UpdateCheck {
                 "Unexpected application or version."
             );
         }
+        report(98);
         let old = CString::new(app.as_os_str().as_bytes())?;
         let new = CString::new(update.bundle.as_os_str().as_bytes())?;
         if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_SWAP) } != 0 {
             return Err(std::io::Error::last_os_error())
                 .context("Couldn’t replace HoverLibrary in this folder.");
         }
+        report(100);
         let mut command = Command::new(exe);
         command.arg("--after-update");
         #[cfg(feature = "isolated")]
@@ -301,7 +335,7 @@ impl UpdateCheck {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn install(version: &Version, _: Option<u64>) -> Result<()> {
+    pub fn install(version: &Version, _: Option<u64>, report: &dyn Fn(u32)) -> Result<()> {
         use std::{os::unix::fs::PermissionsExt, process::Command};
         ensure!(
             cfg!(target_arch = "x86_64"),
@@ -313,7 +347,8 @@ impl UpdateCheck {
             .context("Move HoverLibrary to a writable folder and try again.")?;
         let new = stage.path().join("HoverLibrary");
         let old = stage.path().join("previous");
-        let release = SignedRelease::download(version)?;
+        let release = SignedRelease::download(version, report)?;
+        report(95);
         {
             let mut file = fs::File::create_new(&new)?;
             file.write_all(&release.0)?;
@@ -322,8 +357,10 @@ impl UpdateCheck {
             ))?;
             file.sync_all()?;
         }
+        report(98);
         fs::hard_link(&exe, &old)?;
         fs::rename(&new, &exe)?;
+        report(100);
         let mut command = Command::new(&exe);
         command.arg("--after-update");
         #[cfg(feature = "isolated")]
@@ -343,7 +380,7 @@ impl UpdateCheck {
     }
 
     #[cfg(windows)]
-    pub fn install(version: &Version, handoff: Option<u64>) -> Result<()> {
+    pub fn install(version: &Version, handoff: Option<u64>, report: &dyn Fn(u32)) -> Result<()> {
         ensure!(
             version.pre.is_empty()
                 && version.build.is_empty()
@@ -370,20 +407,21 @@ impl UpdateCheck {
                     getrandom::u64().map_err(|_| anyhow::anyhow!("Couldn’t start the update."))?
                 }
             };
-            for step in ["ready", "started", "failed"] {
+            for step in ["ready", "started", "failed", "progress"] {
                 let name: Vec<_> = format!("Local\\HoverLibrary-{token}-{step}")
                     .encode_utf16()
                     .chain([0])
                     .collect();
                 let event = unsafe {
-                    if handoff.is_some() {
-                        OpenEventW(
+                    match (step, handoff) {
+                        ("progress", None) => CreateSemaphoreW(ptr::null(), 0, 100, name.as_ptr()),
+                        ("progress", _) => OpenSemaphoreW(SEMAPHORE_MODIFY_STATE, 0, name.as_ptr()),
+                        (_, None) => CreateEventW(ptr::null(), 1, 0, name.as_ptr()),
+                        _ => OpenEventW(
                             EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
                             0,
                             name.as_ptr(),
-                        )
-                    } else {
-                        CreateEventW(ptr::null(), 1, 0, name.as_ptr())
+                        ),
                     }
                 };
                 if event.is_null() {
@@ -409,19 +447,41 @@ impl UpdateCheck {
                         return Err(std::io::Error::last_os_error().into());
                     }
                     let process = OwnedHandle::from_raw_handle(info.hProcess);
-                    let wait = [events[0].as_raw_handle(), process.as_raw_handle()];
-                    ensure!(
-                        WaitForMultipleObjects(2, wait.as_ptr(), 0, INFINITE) == WAIT_OBJECT_0,
-                        "Windows couldn’t apply the signed update. Check your connection and folder permissions."
-                    );
+                    let wait = [
+                        events[0].as_raw_handle(),
+                        process.as_raw_handle(),
+                        events[3].as_raw_handle(),
+                    ];
+                    let mut done = 0;
+                    loop {
+                        match WaitForMultipleObjects(3, wait.as_ptr(), 0, INFINITE) {
+                            WAIT_OBJECT_0 => break,
+                            2 => done += 1,
+                            _ => bail!(
+                                "Windows couldn’t apply the signed update. Check your connection and folder permissions."
+                            ),
+                        }
+                        report(done);
+                    }
+                    report(100);
                     helper = Some(process);
                 }
             }
         }
+        let sent = std::cell::Cell::new(0);
+        let relay = |done: u32| {
+            if done > sent.get() {
+                let steps = (done - sent.replace(done)) as i32;
+                unsafe { ReleaseSemaphore(events[3].as_raw_handle(), steps, ptr::null_mut()) };
+            }
+        };
+        let report = if handoff.is_some() { &relay } else { report };
         if let Some(mut file) = stage {
-            let release = SignedRelease::download(version)?;
+            let release = SignedRelease::download(version, report)?;
+            report(95);
             file.write_all(&release.0)?;
             file.as_file().sync_all()?;
+            report(98);
             let staged = file.into_temp_path();
             let replacement: Vec<_> = staged.as_os_str().encode_wide().chain([0]).collect();
             ensure!(
@@ -444,6 +504,7 @@ impl UpdateCheck {
                     }
                     return Err(error.into());
                 }
+                report(100);
                 if handoff.is_some() {
                     let wait = [events[1].as_raw_handle(), events[2].as_raw_handle()];
                     if SetEvent(events[0].as_raw_handle()) == 0

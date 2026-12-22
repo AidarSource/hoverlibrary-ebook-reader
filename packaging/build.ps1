@@ -18,6 +18,8 @@ if (!(Test-Path -LiteralPath $compiler)) {
 $oldPath = $env:Path
 try {
     $env:Path = "$env:SystemRoot;$env:SystemRoot\System32;$env:USERPROFILE\AppData\Local\Microsoft\WindowsApps;$env:USERPROFILE\.cargo\bin"
+    cargo clean --release -p hoverlibrary
+    if ($LASTEXITCODE) { throw 'Cleaning failed' }
     cargo test --release --locked
     if ($LASTEXITCODE) { throw 'Tests failed' }
     cargo fmt --check
@@ -36,7 +38,7 @@ Copy-Item HoverLibrary.exe,fonts/Inter-OFL.txt,fonts/OpenSans-OFL.txt dist/Hover
 if ($LASTEXITCODE) { throw 'Installer build failed' }
 $stage = New-Item "target/$([guid]::NewGuid())/HoverLibrary" -ItemType Directory -Force
 Copy-Item HoverLibrary.exe,fonts/Inter-OFL.txt,fonts/OpenSans-OFL.txt,packaging/Portable.txt,'packaging/Start Menu Shortcut.cmd' $stage.FullName
-Compress-Archive -LiteralPath $stage.FullName -DestinationPath dist/HoverLibrary-Portable.zip -Force
+Compress-Archive -LiteralPath $stage.FullName -DestinationPath dist/HoverLibrary-Windows-Portable.zip -Force
 if ($stage.Parent.Parent.FullName -eq (Resolve-Path target).Path -and $stage.Parent.Name -match '^[0-9a-f-]{36}$') {
     Remove-Item -LiteralPath $stage.Parent.FullName -Recurse -Force
 }

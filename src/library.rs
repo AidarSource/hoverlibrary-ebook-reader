@@ -14,13 +14,15 @@ use std::{
 use tempfile::{NamedTempFile, tempdir_in};
 
 const CREATE:&str="PRAGMA auto_vacuum=FULL;
+BEGIN;
 CREATE TABLE books(id INTEGER PRIMARY KEY AUTOINCREMENT,digest TEXT NOT NULL UNIQUE,title TEXT NOT NULL,author TEXT NOT NULL,cover BLOB,content TEXT NOT NULL,anchor INTEGER NOT NULL DEFAULT 0,shift REAL NOT NULL DEFAULT -1000,progress REAL,opened REAL NOT NULL);
 CREATE TABLE pictures(book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,name TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(book,name));
-CREATE TABLE state(key TEXT PRIMARY KEY,value);";
+CREATE TABLE state(key TEXT PRIMARY KEY,value);
+COMMIT;";
 const VOLUME:&str="CREATE TABLE volume.books(digest TEXT PRIMARY KEY,title TEXT NOT NULL,author TEXT NOT NULL,cover BLOB,content TEXT NOT NULL,anchor INTEGER NOT NULL,shift REAL NOT NULL,progress REAL,opened REAL NOT NULL);
 CREATE TABLE volume.pictures(name TEXT PRIMARY KEY,data BLOB NOT NULL);";
 const FIELDS: &str = "digest,title,author,cover,content,anchor,shift,progress,opened";
-const ORDER: &str = "SELECT id,title,author,progress,digest FROM books ORDER BY id=(SELECT id FROM books WHERE progress IS NOT NULL ORDER BY opened DESC LIMIT 1) DESC,opened DESC";
+const ORDER: &str = "SELECT id,title,author,progress,digest,opened FROM books ORDER BY id=(SELECT id FROM books WHERE progress IS NOT NULL ORDER BY opened DESC LIMIT 1) DESC,opened DESC";
 
 pub struct Book {
     pub id: i64,
@@ -30,6 +32,7 @@ pub struct Book {
     pub digest: String,
     pub dir: PathBuf,
     pub file: Option<PathBuf>,
+    opened: f64,
 }
 pub struct Library {
     pub db: Connection,
@@ -61,7 +64,15 @@ impl Names {
         #[cfg(unix)]
         let stem = &stem[..stem.floor_char_boundary(242)];
         #[cfg(windows)]
-        let stem = stem.as_str();
+        let stem = {
+            let mut room = 225usize.saturating_sub(root.as_os_str().encode_wide().count());
+            let fits = stem.find(|c: char| {
+                let full = room < c.len_utf16();
+                room -= c.len_utf16().min(room);
+                full
+            });
+            &stem[..fits.unwrap_or(stem.len())]
+        };
         let dir = root.join(format!(
             "{}-{}",
             if stem.is_empty() { "Book" } else { stem },
@@ -117,6 +128,10 @@ impl Local {
 impl Library {
     pub fn open(home: &Path, folder: &Path, origin: Option<&Self>, saved: bool) -> Result<Self> {
         ensure!(
+            !saved || folder.is_dir(),
+            "Your saved library is missing. Reconnect the drive or choose another library."
+        );
+        ensure!(
             folder.is_absolute() && folder.is_dir() && !folder.join("metadata.db").exists(),
             "Choose a library folder or an empty folder."
         );
@@ -125,7 +140,8 @@ impl Library {
         ensure!(!index.is_symlink(), "Linked library index");
         let empty = fs::read_dir(folder)?.all(|entry| {
             entry.is_ok_and(|e| {
-                e.file_name() == ".DS_Store" && e.file_type().is_ok_and(|t| t.is_file())
+                (e.file_name() == ".DS_Store" || e.file_name().eq_ignore_ascii_case("desktop.ini"))
+                    && e.file_type().is_ok_and(|t| t.is_file())
             })
         });
         if empty {
@@ -145,7 +161,7 @@ impl Library {
                     fs::create_dir(&target)?;
                     let meta = book.dir.join("metadata.db");
                     Local::new(&meta)?;
-                    Connection::open_with_flags(meta, OpenFlags::SQLITE_OPEN_READ_ONLY)?.backup(
+                    Connection::open_with_flags(meta, OpenFlags::SQLITE_OPEN_READ_WRITE)?.backup(
                         "main",
                         target.join("metadata.db"),
                         None,
@@ -172,7 +188,9 @@ impl Library {
                 }
             }
         }
-        let mut volumes = HashMap::new();
+        let mut volumes = HashMap::<String, (PathBuf, SystemTime)>::new();
+        let mut spare = HashMap::new();
+        let mut unread = vec![];
         for entry in fs::read_dir(folder)? {
             let entry = entry?;
             let dir = entry.path();
@@ -187,47 +205,65 @@ impl Library {
             let meta = dir.join("metadata.db");
             ensure!(!meta.is_symlink(), "Linked book metadata");
             if !meta.try_exists()? {
+                spare.insert(suffix.to_owned(), dir);
                 continue;
             }
             Local::new(&meta)?;
-            let data = Connection::open_with_flags(meta, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            data.execute_batch("PRAGMA trusted_schema=OFF")?;
-            let key: String = data.query_row("SELECT digest FROM books", [], |r| r.get(0))?;
+            let changed = meta.metadata()?.modified()?;
+            let found = Connection::open_with_flags(meta, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .and_then(|data| {
+                    data.execute_batch("PRAGMA trusted_schema=OFF")?;
+                    data.query_row("SELECT digest FROM books", [], |r| r.get::<_, String>(0))
+                });
+            let Ok(key) = found else {
+                let message = format!(
+                    "Couldn’t read the book folder {name}. Close other programs using it or move it out of the library."
+                );
+                unread.push((message, suffix.to_owned()));
+                spare.insert(suffix.to_owned(), dir);
+                continue;
+            };
             ensure!(
                 key.len() == 64
                     && key.bytes().all(|b| b.is_ascii_hexdigit())
-                    && key.starts_with(suffix)
-                    && volumes.insert(key, dir).is_none(),
-                "Invalid or duplicate book folder {name}"
+                    && key.starts_with(suffix),
+                "Invalid book folder {name}"
             );
+            if volumes.get(&key).is_none_or(|(_, last)| changed > *last) {
+                volumes.insert(key, (dir, changed));
+            }
         }
         let mut recovered = None;
-        let mut fresh = !index.try_exists()?;
-        ensure!(
-            !fresh || !volumes.is_empty() || empty,
-            "Choose an empty folder or an existing HoverLibrary library."
-        );
-        if !fresh {
+        let exists = index.try_exists()?;
+        if exists {
             Local::new(&index)?;
         }
+        let mut fresh = !exists || index.metadata()?.len() == 0;
+        ensure!(exists || unread.is_empty(), "{}", unread[0].0);
+        ensure!(
+            exists || !volumes.is_empty() || empty,
+            "Choose an empty folder or an existing HoverLibrary library."
+        );
         let mut db = Connection::open(&index)?;
         if !fresh
             && let Err(err) = db.query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('books','state','pictures')",
+                "SELECT count(*) FROM books a JOIN books b USING(digest) WHERE a.opened>0",
                 [],
-                |r| r.get::<_, i32>(0),
+                |r| r.get::<_, i64>(0),
+            )
+            && matches!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
             )
         {
-            if saved
-                && matches!(
-                    err.sqlite_error_code(),
-                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
-                )
-            {
+            if saved {
                 drop(db);
                 let mut damaged = folder.join("library-damaged.db");
                 if damaged.try_exists()? {
-                    damaged = folder.join(format!("library-damaged-{}.db", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+                    damaged = folder.join(format!(
+                        "library-damaged-{}.db",
+                        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+                    ));
                 }
                 fs::rename(&index, &damaged)?;
                 recovered = Some(damaged);
@@ -252,7 +288,7 @@ impl Library {
         db.prepare(&format!("SELECT id,{FIELDS} FROM books LIMIT 0"))?;
         db.prepare("SELECT book,name,data FROM pictures LIMIT 0")?;
         db.prepare("SELECT key,value FROM state LIMIT 0")?;
-        for (digest, dir) in &volumes {
+        for (digest, (dir, _)) in &volumes {
             if db
                 .prepare("SELECT 1 FROM books WHERE digest=?")?
                 .exists([digest])?
@@ -290,16 +326,31 @@ impl Library {
                     digest: r.get(4)?,
                     dir: PathBuf::new(),
                     file: None,
+                    opened: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (message, suffix) in unread {
+            ensure!(
+                rows.iter().any(|b| b.digest.starts_with(&suffix)),
+                "{message}"
+            );
+        }
         for mut book in rows {
             let named = Names::new(folder, &book.title, &book.digest, "fb2")?;
             let stored = volumes.remove(&book.digest);
-            let dir = stored.as_ref().unwrap_or(&named.dir);
-            Local::new(dir).with_context(|| format!("Missing folder for “{}”", book.title))?;
+            let rebuild = stored.is_none();
+            let mut dir = stored
+                .map(|(dir, _)| dir)
+                .or_else(|| spare.remove(&book.digest[..12]))
+                .or_else(|| spare.remove(&book.digest))
+                .unwrap_or_else(|| named.dir.clone());
+            if rebuild {
+                let _ = fs::create_dir(&dir);
+            }
+            Local::new(&dir).with_context(|| format!("Missing folder for “{}”", book.title))?;
             let mut paths = vec![];
-            for entry in fs::read_dir(dir)? {
+            for entry in fs::read_dir(&dir)? {
                 let p = entry?.path();
                 if p.is_file()
                     && p.extension().is_some_and(|x| {
@@ -310,21 +361,19 @@ impl Library {
                     paths.push(p);
                 }
             }
-            let mut file = None;
+            let mut original = None;
             for p in &paths {
-                if paths.len() > 1 || stored.is_none() || p.file_stem().is_some_and(|s| s == "book")
-                {
+                if paths.len() > 1 || rebuild || p.file_stem().is_some_and(|s| s == "book") {
                     let mut hash = Sha256::new();
                     std::io::copy(&mut fs::File::open(p)?, &mut hash)?;
                     if format!("{:x}", hash.finalize()) != book.digest {
                         continue;
                     }
                 }
-                file = Some(named.dir.join(p.file_name().context("No filename")?));
+                original = p.file_name();
                 break;
             }
-            if stored.is_none() {
-                ensure!(file.is_some(), "Missing original for {}", book.title);
+            if rebuild {
                 let temp = tempdir_in(folder)?;
                 let meta = temp.path().join("metadata.db");
                 db.execute("ATTACH ? AS volume", [meta.to_string_lossy()])?;
@@ -338,16 +387,19 @@ impl Library {
                     [book.id],
                 )?;
                 db.execute_batch("DETACH volume")?;
-                fs::rename(meta, dir.join("metadata.db"))?;
+                if fs::rename(meta, dir.join("metadata.db")).is_ok() {
+                    let _ = fs::remove_file(dir.join("metadata.db-journal"));
+                }
             }
-            if dir != &named.dir {
-                fs::rename(dir, &named.dir)?;
+            if dir != named.dir && fs::rename(&dir, &named.dir).is_ok() {
+                dir = named.dir;
             }
+            let mut file = original.map(|name| dir.join(name));
             if let Some(p) = file
                 .as_mut()
                 .filter(|p| p.file_stem().is_some_and(|s| s == "book"))
             {
-                let target = named.dir.join(
+                let target = dir.join(
                     Names::new(
                         folder,
                         &book.title,
@@ -356,12 +408,11 @@ impl Library {
                     )?
                     .file,
                 );
-                if !target.exists() {
-                    fs::rename(&*p, &target)?;
+                if !target.exists() && fs::rename(&*p, &target).is_ok() {
                     *p = target;
                 }
             }
-            book.dir = named.dir;
+            book.dir = dir;
             book.file = file;
             books.push(book);
         }
@@ -464,10 +515,33 @@ impl Library {
         }
         backup.commit()?;
         drop(data);
-        fs::rename(&dir, &names.dir)?;
-        if let Err(e) = tx.commit() {
-            fs::rename(&names.dir, dir)?;
-            return Err(e.into());
+        let pending = if names.dir.is_dir() {
+            Local::new(&names.dir)?;
+            let _ = fs::remove_file(names.dir.join("metadata.db-journal"));
+            [names.file.as_str(), "metadata.db"]
+                .map(|part| (dir.join(part), names.dir.join(part)))
+                .to_vec()
+        } else {
+            vec![(dir, names.dir.clone())]
+        };
+        let mut moved = vec![];
+        let result = (|| -> Result<()> {
+            for (from, to) in &pending {
+                ensure!(
+                    !to.try_exists()?,
+                    "A different file already uses this name."
+                );
+                fs::rename(from, to)?;
+                moved.push((from, to));
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            for (from, to) in moved.into_iter().rev() {
+                fs::rename(to, from)?;
+            }
+            return Err(e);
         }
         self.books.insert(
             usize::from(self.books.first().is_some_and(|b| b.progress.is_some())),
@@ -479,6 +553,7 @@ impl Library {
                 digest,
                 file: Some(names.dir.join(names.file)),
                 dir: names.dir,
+                opened: self.books.iter().map(|b| b.opened).fold(0., f64::max) + 1.,
             },
         );
         Ok(id)
@@ -524,9 +599,10 @@ impl Library {
         result?;
         match change {
             Change::Open => {
-                b.progress.get_or_insert(0.);
-                let b = self.books.remove(i);
-                self.books.insert(0, b);
+                let top = self.books.iter().map(|b| b.opened).fold(0., f64::max);
+                self.books[i].opened = top + 1.;
+                self.books[i].progress.get_or_insert(0.);
+                self.books.sort_by(|a, b| b.opened.total_cmp(&a.opened));
             }
             Change::Position(_, _, p) => b.progress = Some(p),
             Change::Rename(title) => {
@@ -560,7 +636,7 @@ impl Library {
                     if target != *file {
                         #[cfg(windows)]
                         let available = !target.try_exists()?
-                            || target.as_os_str().eq_ignore_ascii_case(file.as_os_str());
+                            || fs::canonicalize(&target)? == fs::canonicalize(&*file)?;
                         #[cfg(unix)]
                         let available = {
                             use std::os::unix::fs::MetadataExt;
@@ -595,7 +671,7 @@ impl Library {
         ensure!(b.dir.parent() == Some(&self.folder), "Folder moved");
         let meta = b.dir.join("metadata.db");
         Local::new(&meta)?;
-        let db = Connection::open_with_flags(&meta, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = Connection::open_with_flags(&meta, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         ensure!(
             db.query_row("SELECT digest FROM books", [], |r| r.get::<_, String>(0))? == b.digest,
             "Metadata mismatch"
@@ -646,9 +722,17 @@ impl Library {
             return Err(err);
         }
         let b = self.books.remove(i);
+        let read = self.books.iter().filter(|b| b.progress.is_some());
+        let last = read
+            .max_by(|a, b| a.opened.total_cmp(&b.opened))
+            .map(|b| b.id);
+        self.books.sort_by(|a, b| {
+            let first = (Some(b.id) == last).cmp(&(Some(a.id) == last));
+            first.then(b.opened.total_cmp(&a.opened))
+        });
         tmp.close()?;
         if fs::read_dir(&b.dir)?.next().is_none() {
-            fs::remove_dir(b.dir)?;
+            let _ = fs::remove_dir(b.dir);
         }
         Ok(())
     }

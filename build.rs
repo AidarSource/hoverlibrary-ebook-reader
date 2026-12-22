@@ -52,6 +52,8 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon("icon.ico")
+            .set("FileDescription", "HoverLibrary")
+            .set("ProductName", "HoverLibrary")
             .compile()
             .unwrap();
         println!("cargo:rerun-if-changed=icon.ico");

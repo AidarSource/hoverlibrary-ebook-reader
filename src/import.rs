@@ -25,6 +25,8 @@ pub static ATTR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
 static LABEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)(?:encoding|charset)\s*=\s*["']?\s*([\w.:-]+)"#).unwrap());
+static NOTES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/|<!--|-->|<!\[CDATA\[|\]\]>").unwrap());
 static WHITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t\r\n\x0c]+").unwrap());
 static BODIES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<(?:\w+:)?body\b[^>]*>(.*?)(?:</(?:\w+:)?body\s*>|\z)").unwrap()
@@ -106,7 +108,7 @@ impl Publication {
                 .find_iter(s)
                 .filter_map(|m| {
                     let a = m.as_str();
-                    if a.starts_with("<![CDATA[") {
+                    if a.starts_with("<![CDATA[") && a.ends_with("]]>") {
                         Some(&a[9..a.len() - 3])
                     } else if a.starts_with('<') {
                         None
@@ -120,6 +122,7 @@ impl Publication {
         };
         let mut store = HashMap::new();
         let mut chapters = vec![];
+        let mut sheets = HashMap::new();
         let mut front = String::new();
         let names;
         let mut authors = vec![];
@@ -156,7 +159,7 @@ impl Publication {
                 front = v.trim_start_matches('#').to_owned();
             }
             for body in BODIES.captures_iter(&src) {
-                chapters.push((String::new(), body[1].to_owned()));
+                chapters.push((String::new(), body[1].to_owned(), vec![]));
             }
         } else {
             let mut zip =
@@ -193,12 +196,19 @@ impl Publication {
                 "This book is copy-protected."
             );
             let container = read("meta-inf/container.xml")?;
-            let root = fields(&container)
-                .get("full-path")
-                .map(|s| resolve("", s))
+            let roots = TOKENS
+                .find_iter(&container)
+                .filter_map(|m| fields(m.as_str()).remove("full-path"))
+                .map(|s| resolve("", &s))
                 .filter(|s| files.contains_key(s))
-                .or_else(|| files.keys().find(|k| k.ends_with(".opf")).cloned())
-                .context("Missing EPUB package")?;
+                .collect::<Vec<_>>();
+            let root = roots
+                .iter()
+                .find(|s| s.ends_with(".opf"))
+                .or(roots.first())
+                .or_else(|| files.keys().filter(|k| k.ends_with(".opf")).min())
+                .context("Missing EPUB package")?
+                .clone();
             let pkg = read(&root)?;
             names = entries(&pkg, "title");
             authors = entries(&pkg, "creator");
@@ -257,29 +267,28 @@ impl Publication {
                 }
             }
             for id in order {
-                let key = manifest.get(&id).context("Missing spine item")?;
+                let Some(key) = manifest.get(&id) else {
+                    continue;
+                };
+                ensure!(files.contains_key(key), "Missing chapter {key}");
                 let src = read(key)?;
-                ensure!(!src.is_empty(), "Missing or empty chapter {key}");
-                let mut sheets = String::new();
+                let mut links = vec![];
                 for m in TOKENS
                     .find_iter(&src)
                     .filter(|m| m.as_str().starts_with("<link"))
                 {
                     if let Some(link) = fields(m.as_str())
                         .get("href")
-                        .filter(|s| s.ends_with(".css"))
+                        .filter(|s| s.to_lowercase().ends_with(".css"))
                     {
-                        sheets.push_str(&read(&resolve(key, link))?);
+                        let link = resolve(key, link);
+                        if !sheets.contains_key(&link) {
+                            sheets.insert(link.clone(), read(&link).unwrap_or_default());
+                        }
+                        links.push(link);
                     }
                 }
-                chapters.push((
-                    key.clone(),
-                    if sheets.is_empty() {
-                        src
-                    } else {
-                        format!("<style>{sheets}</style>{src}")
-                    },
-                ));
+                chapters.push((key.clone(), src, links));
             }
             archive = Some(zip);
         }
@@ -289,15 +298,17 @@ impl Publication {
             }
             let mut raw = vec![];
             if let (Some(zip), Some(name)) = (&mut archive, files.get(key)) {
-                let n = zip
-                    .by_name(name)?
-                    .take(64 * 1024 * 1024 + 1)
-                    .read_to_end(&mut raw)?;
-                total += n as u64;
+                let whole = zip
+                    .by_name(name)
+                    .is_ok_and(|f| f.take(64 * 1024 * 1024 + 1).read_to_end(&mut raw).is_ok());
+                total += raw.len() as u64;
                 ensure!(
-                    n <= 64 * 1024 * 1024 && total <= 512 * 1024 * 1024,
+                    raw.len() <= 64 * 1024 * 1024 && total <= 512 * 1024 * 1024,
                     "EPUB image limit exceeded"
                 );
+                if !whole {
+                    raw.clear();
+                }
             }
             Ok(raw)
         };
@@ -307,18 +318,39 @@ impl Publication {
         let mut content = String::new();
         let mut readable = false;
         let mut gap = false;
-        for (path, src) in chapters {
-            let mut css = HashMap::new();
-            if !fb && src.contains("<style") {
-                for sheet in entries(&src, "style") {
-                    for rule in sheet.split('}') {
-                        if let Some((selector, decl)) = rule.split_once('{') {
-                            for key in selector.split(',') {
-                                css.insert(key.trim().to_owned(), decl.to_lowercase());
+        let mut css: HashMap<String, String> = HashMap::new();
+        let mut styled = (vec![], vec![]);
+        for (path, src, links) in chapters {
+            let inside = if !fb && src.contains("<style") {
+                entries(&src, "style")
+            } else {
+                vec![]
+            };
+            let looks = (links, inside);
+            if looks != styled {
+                css.clear();
+                for sheet in looks.0.iter().filter_map(|k| sheets.get(k)).chain(&looks.1) {
+                    let mut nested = false;
+                    for rule in NOTES.replace_all(sheet, "").split('}') {
+                        let Some((selector, decl)) = rule.split_once('{') else {
+                            nested = false;
+                            continue;
+                        };
+                        nested |= decl.contains('{')
+                            && selector
+                                .rsplit(';')
+                                .next()
+                                .is_some_and(|s| s.trim().starts_with('@'));
+                        if !nested {
+                            for key in selector.split([',', ';']) {
+                                let rules = css.entry(key.trim().to_owned()).or_default();
+                                rules.push_str(&decl.to_lowercase());
+                                rules.push(';');
                             }
                         }
                     }
                 }
+                styled = looks;
             }
             let body = BODIES
                 .captures(&src)
@@ -327,10 +359,17 @@ impl Publication {
             let mut stack = vec![(String::new(), Style::default())];
             let mut line = String::new();
             let mut kind = String::new();
+            let mut spaced = false;
+            let mut mark = 0;
+            let mut big = 0;
             gap |= !content.is_empty();
-            for part in TOKENS.find_iter(body).map(|m| m.as_str()).chain(["<p>"]) {
+            for part in TOKENS.find_iter(body).map(Some).chain([None]) {
+                if part.is_none() {
+                    stack.truncate(1);
+                }
+                let part = part.map_or("<p>", |m| m.as_str());
                 let style = &stack.last().unwrap().1;
-                let raw = part.starts_with("<![CDATA[");
+                let raw = part.starts_with("<![CDATA[") && part.ends_with("]]>");
                 if raw || !part.starts_with('<') || part == "<" {
                     if style.skip {
                         continue;
@@ -341,7 +380,13 @@ impl Publication {
                         decode(part)
                     };
                     let value = value
-                        .replace(['\u{200b}', '\u{2060}', '\u{feff}'], "")
+                        .replace(
+                            [
+                                '\u{ad}', '\u{200b}', '\u{2060}', '\u{fe0e}', '\u{fe0f}',
+                                '\u{feff}',
+                            ],
+                            "",
+                        )
                         .replace('\u{202f}', "\u{a0}")
                         .replace('\u{2003}', "\u{a0}\u{a0}");
                     let words = if style.pre {
@@ -349,7 +394,7 @@ impl Publication {
                     } else {
                         WHITE.replace_all(&value, " ").into_owned()
                     };
-                    let words = if line.is_empty() || line.ends_with(' ') {
+                    let words = if line.is_empty() || spaced {
                         words.trim_start_matches(' ')
                     } else {
                         &words
@@ -357,10 +402,19 @@ impl Publication {
                     if words.is_empty() {
                         continue;
                     }
+                    let shown = words.trim().chars().count();
                     if line.is_empty() {
+                        big = 0;
+                    }
+                    if line.is_empty()
+                        || kind == "large" && big < 4 && shown > 0
+                        || line.len() == mark && style.kind.starts_with('h')
+                    {
                         kind = style.kind.clone();
                     }
-                    readable |= !words.trim().is_empty();
+                    big += shown;
+                    spaced = words.ends_with(' ');
+                    readable |= shown > 0;
                     let mut piece = encode_text(words).replace('\n', "<br/>");
                     for (yes, tag) in [
                         (style.bold, "b"),
@@ -410,18 +464,22 @@ impl Publication {
                 }
                 next.skip |= matches!(
                     t,
-                    "head" | "style" | "script" | "rt" | "rp" | "template" | "audio" | "video"
-                ) || !fb && t == "title"
+                    "head" | "script" | "rt" | "rp" | "template" | "audio" | "video"
+                ) || !fb
+                    && matches!(t, "title" | "style" | "annotation" | "annotation-xml")
                     || a.contains_key("hidden")
                     || a.get("epub:type")
                         .is_some_and(|s| matches!(s.as_str(), "landmarks" | "page-list"));
                 let mut block = false;
+                let mut hide = false;
                 for rule in inline.split(';') {
                     if let Some((key, v)) = rule.split_once(':') {
                         let v = v.trim().trim_end_matches("!important").trim();
                         match key.trim() {
-                            "display" if v == "none" => next.skip = true,
-                            "display" if v == "block" => block = true,
+                            "display" => {
+                                hide = v == "none";
+                                block = v == "block";
+                            }
                             "font-weight" => {
                                 next.bold =
                                     v == "bold" || v.parse::<u16>().unwrap_or_default() >= 600
@@ -440,12 +498,13 @@ impl Publication {
                                     "x-large" | "xx-large" | "2em" | "1.5em" | "150%" | "200%"
                                 ) =>
                             {
-                                next.kind = "h2".into()
+                                next.kind = "large".into()
                             }
                             _ => {}
                         }
                     }
                 }
+                next.skip |= hide;
                 if let Some(v) = a
                     .get("align")
                     .filter(|v| matches!(v.as_str(), "center" | "right"))
@@ -468,18 +527,19 @@ impl Publication {
                     };
                     if !seen.contains_key(&key) {
                         let data = image_bytes(&key)?;
-                        if let Ok((w, h)) = image::ImageReader::new(Cursor::new(&data))
+                        let dims = image::ImageReader::new(Cursor::new(&data))
                             .with_guessed_format()?
                             .into_dimensions()
-                            && w > 2
-                            && h > 2
-                            && u64::from(w) * u64::from(h) <= 64_000_000
-                        {
+                            .ok()
+                            .filter(|&(w, h)| {
+                                w > 2 && h > 2 && u64::from(w) * u64::from(h) <= 64_000_000
+                            });
+                        if dims.is_some() {
                             pictures.push(data);
-                            seen.insert(key.clone(), (pictures.len(), w, h));
                         }
+                        seen.insert(key.clone(), dims.map(|(w, h)| (pictures.len(), w, h)));
                     }
-                    if let Some(&(id, w, h)) = seen.get(&key) {
+                    if let Some(&Some((id, w, h))) = seen.get(&key) {
                         let height = a
                             .get("height")
                             .and_then(|s| s.parse::<f32>().ok())
@@ -544,8 +604,15 @@ impl Publication {
                         | "date"
                         | "empty-line"
                 );
-                if !next.skip && (block || tall) {
-                    if !line.trim().is_empty() {
+                let held = mark > 0
+                    && line.len() == mark
+                    && !(tall || t == "table" || end && matches!(t, "li" | "ul" | "ol"));
+                if !next.skip && (block || tall) && !held {
+                    let mut words = line.trim_end();
+                    while let Some(s) = words.strip_suffix("<br/>") {
+                        words = s.trim_end();
+                    }
+                    if !words.is_empty() {
                         if gap && !content.is_empty() && kind != "cell" {
                             content.push_str(r#"<p class="gap">&nbsp;</p>"#);
                         }
@@ -553,14 +620,23 @@ impl Publication {
                         if kind.is_empty() {
                             content.push_str("<p>")
                         } else {
+                            let kind = if kind == "large" { "h2" } else { &kind };
                             content.push_str(&format!("<p class=\"{kind}\">"));
                         }
-                        content.push_str(line.trim_end());
+                        content.push_str(words);
                         content.push_str("</p>");
-                    } else if t == "empty-line" || t == "p" && end && !line.is_empty() {
+                    } else if t == "empty-line"
+                        || line.contains("<br/>")
+                        || t == "p" && end && !line.is_empty()
+                    {
                         gap = true;
                     }
                     line.clear();
+                    mark = 0;
+                }
+                if line.is_empty() {
+                    kind = style.kind.clone();
+                    big = 0;
                 }
                 if !pic.is_empty() {
                     if tall {
@@ -570,9 +646,15 @@ impl Publication {
                         content.push_str(&format!("<p class=\"picture\">{pic}</p>"));
                     } else {
                         line.push_str(&pic);
+                        spaced = false;
                     }
                 }
-                if !next.skip && matches!(t, "table" | "tr" | "td" | "th") {
+                if !next.skip
+                    && matches!(t, "table" | "tr" | "td" | "th")
+                    && !(t == "table" && part.ends_with("/>"))
+                    && stack.iter().filter(|(k, _)| k == "table").count()
+                        == usize::from(end || t != "table")
+                {
                     let tag = if t == "th" { "td" } else { t };
                     if end {
                         content.push_str(&format!("</{tag}>"));
@@ -584,6 +666,7 @@ impl Publication {
                 }
                 if t == "q" && !next.skip {
                     line.push(if end { '”' } else { '“' });
+                    spaced = false;
                 }
                 if end {
                     if let Some(n) = stack.iter().rposition(|(k, _)| k == t).filter(|n| *n > 0) {
@@ -652,9 +735,14 @@ impl Publication {
                         } else {
                             line.push_str("•&nbsp;&nbsp;");
                         }
+                        mark = line.len();
+                        spaced = true;
                     }
                     "hr" if !next.skip => content.push_str(r#"<p class="center">*   *   *</p>"#),
-                    "br" if !next.skip => line.push_str("<br/>"),
+                    "br" if !next.skip => {
+                        line.push_str("<br/>");
+                        spaced = true;
+                    }
                     _ => {}
                 }
                 if !part.ends_with("/>")

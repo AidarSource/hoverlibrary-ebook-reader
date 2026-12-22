@@ -25,8 +25,8 @@ jobs:
           name: windows-x64
           if-no-files-found: error
           path: |
-            dist/HoverLibrary-Setup.exe
-            dist/HoverLibrary-Portable.zip
+            dist/HoverLibrary-Windows-Setup.exe
+            dist/HoverLibrary-Windows-Portable.zip
 
   macos:
     strategy:
@@ -70,8 +70,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libssl-dev libgl1-mesa-dev libgl1-mesa-dri \
             libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxi-dev libxcursor1 libxrandr2 \
-            libxinerama1 libwayland-dev python3-yaml xauth xvfb zip
-      - run: /usr/bin/python3 packaging/test-workflow.py
+            libxinerama1 libwayland-dev xauth xvfb zip
       - run: bash packaging/linux.sh
       - uses: actions/upload-artifact@v4
         if: always()
@@ -127,11 +126,33 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          assets=(dist/HoverLibrary-Setup.exe dist/HoverLibrary-Portable.zip)
-          for archive in dist/HoverLibrary-macOS.zip dist/HoverLibrary-Linux-x86_64.zip; do
-            if [[ -f "$archive" ]]; then
-              assets+=("$archive")
+          set -eu
+          cd dist
+          tag="$GITHUB_REF_NAME"
+          link="https://github.com/$GH_REPO/releases/download/$tag"
+          packages=(HoverLibrary-Windows-Setup.exe HoverLibrary-Windows-Portable.zip)
+          notes="**Windows 10 and 11:** [HoverLibrary-Windows-Setup.exe]($link/HoverLibrary-Windows-Setup.exe) installs the app. [HoverLibrary-Windows-Portable.zip]($link/HoverLibrary-Windows-Portable.zip) runs without installing."
+          if [[ -f HoverLibrary-macOS.zip ]]; then
+            packages+=(HoverLibrary-macOS.zip)
+            notes+=$'\n\n'"**macOS (preview):** [HoverLibrary-macOS.zip]($link/HoverLibrary-macOS.zip)"
+          fi
+          if [[ -f HoverLibrary-Linux-x86_64.zip ]]; then
+            packages+=(HoverLibrary-Linux-x86_64.zip)
+            notes+=$'\n\n'"**Linux x86-64 (preview):** [HoverLibrary-Linux-x86_64.zip]($link/HoverLibrary-Linux-x86_64.zip)"
+          fi
+          published=true
+          present="$(gh release view "$tag" --json assets --jq '.assets[].name')" || published=false
+          assets=()
+          for package in "${packages[@]}"; do
+            if ! grep -qxF "$package" <<< "$present" || ! grep -qxF "$package.sig" <<< "$present"; then
+              assets+=("$package" "$package.sig")
             fi
           done
-          gh release create "$GITHUB_REF_NAME" "${assets[@]}" "${assets[@]/%/.sig}" --verify-tag --generate-notes
+          if [[ "$published" = false ]]; then
+            gh release create "$tag" "${assets[@]}" --verify-tag --generate-notes --notes "$notes"
+          elif [[ ${#assets[@]} -gt 0 ]]; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+            gh release edit "$tag" --draft=false
+          fi

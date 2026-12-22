@@ -11,6 +11,7 @@ use std::{
 static WORDS: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("precache.json")).unwrap());
 
+pub const OFFLINE: &str = "Connect to the internet to look up this word.";
 pub static CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
 type Reply = Arc<OnceLock<Arc<Value>>>;
 
@@ -47,8 +48,9 @@ impl Cache {
                 return data;
             }
         }
-        let db = rusqlite::Connection::open(path)
-            .and_then(|db| {
+        let mut db = None;
+        for _ in 0..2 {
+            let opened = rusqlite::Connection::open(path).and_then(|db| {
                 db.execute_batch(
                     "CREATE TABLE IF NOT EXISTS definitions(
                 word TEXT PRIMARY KEY, data TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -56,8 +58,19 @@ impl Cache {
                 DELETE FROM definitions WHERE expires <= unixepoch();",
                 )?;
                 Ok(db)
-            })
-            .ok();
+            });
+            if let Err(e) = &opened
+                && matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                )
+                && std::fs::remove_file(path).is_ok()
+            {
+                continue;
+            }
+            db = opened.ok();
+            break;
+        }
         let saved = db
             .as_ref()
             .and_then(|db| {
@@ -197,7 +210,11 @@ impl Dictionary {
         if !entries.is_empty() {
             return json!({"word":key,"entries":entries});
         }
-        if let Ok(body) = fetch(true)
+        let backup = fetch(true);
+        if reason == OFFLINE && !backup.as_ref().is_err_and(|e| e == OFFLINE) {
+            reason = "Lookup failed".into();
+        }
+        if let Ok(body) = backup
             && let Ok(Value::Array(items)) = serde_json::from_str(&body)
         {
             'outer: for item in &items {
@@ -258,21 +275,27 @@ impl Dictionary {
                                     "text/html,application/xhtml+xml",
                                 )
                             };
-                            let mut res = crate::CLIENT.get(format!("{base}{key}"))
+                            crate::CLIENT.get(format!("{base}{key}"))
                             .header("Accept", accept)
                             .header("Accept-Language", "en-US,en;q=0.9")
                             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+                            .config()
+                            .timeout_resolve(Some(Duration::from_secs(4)))
+                            .timeout_connect(Some(Duration::from_secs(4)))
+                            .build()
                             .call()
+                            .and_then(|mut res| {
+                                res.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string()
+                            })
                             .map_err(|e| match e {
-                            ureq::Error::StatusCode(404)=>"Word not found".into(),
-                            ureq::Error::StatusCode(n)=>format!("HTTP {n}"),
-                            _=>"Lookup failed".into()
-                        })?;
-                            res.body_mut()
-                                .with_config()
-                                .limit(4 * 1024 * 1024)
-                                .read_to_string()
-                                .map_err(|_| "Lookup failed".to_string())
+                                ureq::Error::StatusCode(404) => "Word not found".into(),
+                                ureq::Error::StatusCode(n) => format!("HTTP {n}"),
+                                ureq::Error::HostNotFound
+                                | ureq::Error::ConnectionFailed
+                                | ureq::Error::Io(_)
+                                | ureq::Error::Timeout(_) => OFFLINE.into(),
+                                _ => "Lookup failed".into(),
+                            })
                         };
                         let data = match CACHE_PATH.get() {
                             Some(path) => CACHE.lookup(path, &key, fetch),
@@ -556,4 +579,23 @@ fn hover_text_follows_reading_zoom_except_for_heading() {
             assert_eq!(sizes, [11., 26., definition, example]);
         }
     });
+}
+
+#[test]
+fn damaged_cache_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dictionary.db");
+    let fetch = |_| {
+        Ok(r#"<div class="pr dictionary" data-id="cacd"><div class="def ddef_d db">sample</div></div>"#.to_string())
+    };
+    Cache::default().lookup(&path, "exampleword", fetch);
+    let good = std::fs::read(&path).unwrap();
+    for damaged in [vec![1; 5000], good[..good.len() / 2].to_vec()] {
+        std::fs::write(&path, damaged).unwrap();
+        let data = Cache::default().lookup(&path, "exampleword", fetch);
+        assert_eq!(
+            Cache::default().lookup(&path, "exampleword", |_| panic!()),
+            data
+        );
+    }
 }

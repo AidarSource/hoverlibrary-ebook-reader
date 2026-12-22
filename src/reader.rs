@@ -92,6 +92,7 @@ struct Block {
     pos: Pos2,
     job: Arc<LayoutJob>,
     extent: Vec2,
+    shift: f32,
     start: usize,
     pictures: Vec<(String, Rect)>,
     size: Vec2,
@@ -107,6 +108,7 @@ pub struct Page {
     blocks: Vec<Block>,
     lines: Vec<Line>,
     chars: Vec<char>,
+    raised: Vec<usize>,
     cells: Vec<Rect>,
     limit: f32,
     size: Vec2,
@@ -248,10 +250,17 @@ impl Page {
                 if !page.blocks.is_empty() {
                     y += before;
                 }
-                job.wrap.max_width = available.max(20.);
+                y = (y * page.scale).round() / page.scale;
+                job.wrap.max_width = available.max(20.).round();
+                job.halign = match kind.as_str() {
+                    "h1" | "h2" | "h3" | "h4" | "center" => Align::Center,
+                    "right" => Align::RIGHT,
+                    _ => Align::LEFT,
+                };
                 let galley = ctx.fonts(|f| {
                     epaint::text::layout(&mut f.lock().fonts, Arc::new(std::mem::take(&mut job)))
                 });
+                let shift = -galley.rect.min.x;
                 let start = page.chars.len();
                 let n = page.blocks.len();
                 let text = galley.text();
@@ -286,11 +295,17 @@ impl Page {
                     for r in &galley.rows {
                         for (name, at, sz) in &inline {
                             if (glyph..glyph + r.glyphs.len()).contains(at) {
-                                let point =
-                                    r.pos + vec2(r.x_offset(*at - glyph), (r.size.y - sz.y) / 2.);
+                                let left = shift + r.x_offset(*at - glyph);
+                                let point = r.pos + vec2(left, (r.size.y - sz.y) / 2.);
                                 pictures.push((name.clone(), Rect::from_min_size(point, *sz)));
                             }
                         }
+                        let fillers = inline
+                            .iter()
+                            .filter(|(_, at, _)| {
+                                (glyph..glyph + r.glyphs.len()).contains(&(at + 1))
+                            })
+                            .count();
                         glyph += r.glyphs.len() + usize::from(r.ends_with_newline);
                         page.lines.push(Line {
                             top: y + r.pos.y,
@@ -304,6 +319,7 @@ impl Page {
                         {
                             utf += c.len_utf16();
                         }
+                        utf -= fillers;
                     }
                     page.chars.extend(text.chars());
                 }
@@ -314,6 +330,7 @@ impl Page {
                 page.blocks.push(Block {
                     pos,
                     extent: galley.size(),
+                    shift,
                     job: galley.job,
                     start,
                     pictures,
@@ -344,7 +361,7 @@ impl Page {
                         let sz = image_size * factor;
                         inline.push((std::mem::take(&mut picture), job.text.chars().count(), sz));
                         job.append(
-                            "\u{fffc}",
+                            "\u{fffc}\u{2060}",
                             0.,
                             TextFormat {
                                 font_id: FontId::proportional(1.),
@@ -372,6 +389,21 @@ impl Page {
                     "\n".into()
                 } else {
                     html_escape::decode_html_entities(t)
+                        .chars()
+                        .map(|c| match c {
+                            '\u{ad}' | '\u{fe0e}' | '\u{fe0f}' => '\u{2060}',
+                            '\u{2010}' | '\u{2011}' => '-',
+                            '\u{2012}' => '–',
+                            '\u{2028}' | '\u{2029}' => '\n',
+                            '\u{80}'..='\u{9f}' => encoding_rs::WINDOWS_1252
+                                .decode_without_bom_handling(&[c as u8])
+                                .0
+                                .chars()
+                                .next()
+                                .unwrap_or(c),
+                            _ => c,
+                        })
+                        .collect::<String>()
                 };
                 let heading = matches!(kind.as_str(), "h1" | "h2" | "h3" | "h4");
                 let (mut font, lh) = match kind.as_str() {
@@ -406,6 +438,10 @@ impl Page {
                     0.
                 };
                 let stroke = Stroke::new(1f32, Color32::from_rgb(a.ink[0], a.ink[1], a.ink[2]));
+                if flags[5] || flags[6] {
+                    let first = page.chars.len() + job.text.chars().count();
+                    page.raised.extend(first..first + words.chars().count());
+                }
                 job.append(
                     &words,
                     indent,
@@ -444,10 +480,10 @@ pub struct Reader {
     page: Page,
     anchor: usize,
     shift: f32,
-    offset: f32,
+    offset: f64,
     goal: f32,
-    lead: f32,
-    trail: f32,
+    lead: f64,
+    trail: f64,
     pull: f32,
     most: f32,
     ghost: f32,
@@ -469,6 +505,7 @@ pub struct Reader {
     pub ink: [u8; 3],
     pub images: HashMap<String, TextureHandle>,
     dirty: Option<Instant>,
+    retry: Option<Instant>,
     pub panel: bool,
     pub colors: u8,
     pub opened: Instant,
@@ -527,6 +564,7 @@ impl Reader {
             ink: THEMES[0].2,
             images: HashMap::new(),
             dirty: None,
+            retry: None,
             panel: false,
             colors: 0,
             opened: Instant::now(),
@@ -557,6 +595,7 @@ impl Reader {
             Change::Position(self.anchor, self.shift, progress.into()),
         )?;
         self.dirty = None;
+        self.retry = None;
         Ok(())
     }
     pub fn show(
@@ -655,7 +694,7 @@ impl Reader {
             self.adrift = false;
             self.pace = false;
             self.ghost = 0.;
-            self.save(lib)?;
+            let _ = self.save(lib);
             self.dictionary.deadline = None;
             self.dictionary.word.clear();
             self.dictionary.pending = None;
@@ -671,9 +710,9 @@ impl Reader {
                 .unwrap_or(&self.page.lines[0]);
             self.goal =
                 (line.top + self.shift.min(line.bottom - line.top)).clamp(0., self.page.limit);
-            self.lead = self.goal;
-            self.trail = self.goal;
-            self.offset = self.goal;
+            self.offset = self.goal.into();
+            self.lead = self.offset;
+            self.trail = self.offset;
         }
         let page = &self.page;
         let lines = &page.lines;
@@ -730,7 +769,7 @@ impl Reader {
                         MouseWheelUnit::Point => delta.y * 120. / reach.max(1.),
                         MouseWheelUnit::Page => delta.y * 120. * size.y / reach.max(1.),
                     };
-                    let ahead = (self.offset - self.goal) * turn.signum();
+                    let ahead = (self.offset as f32 - self.goal) * turn.signum();
                     let rushed = self.pace
                         && ahead > 0.
                         && (self.most > 38.4 * 100. || ahead > size.y * 0.75);
@@ -784,7 +823,8 @@ impl Reader {
                         matches!(key, Key::PageDown | Key::ArrowRight | Key::Space) && !back;
                     if *repeat
                         && (step != 0
-                            || (ahead || back) && (self.goal - self.offset).abs() > height / 4.)
+                            || (ahead || back)
+                                && (self.goal - self.offset as f32).abs() > height / 4.)
                     {
                         continue;
                     }
@@ -893,7 +933,9 @@ impl Reader {
                     }
                     let goal = goal.clamp(0., limit);
                     if matches!(key, Key::Home | Key::End) {
-                        self.offset = self.offset.clamp(goal - height * 2., goal + height * 2.);
+                        self.offset = self
+                            .offset
+                            .clamp((goal - height * 2.).into(), (goal + height * 2.).into());
                         self.lead = self.offset;
                         self.trail = self.offset;
                     }
@@ -901,7 +943,7 @@ impl Reader {
                     self.pull = if step != 0 { 16. } else { 11. };
                     self.most = if step != 0 {
                         38.4 * 30.
-                    } else if (goal - self.offset).abs() < height * 1.5 {
+                    } else if (goal - self.offset as f32).abs() < height * 1.5 {
                         38.4 * 60.
                     } else {
                         f32::INFINITY
@@ -948,7 +990,7 @@ impl Reader {
                         ctx.copy_text(
                             page.chars[lo..hi]
                                 .iter()
-                                .filter(|c| **c != '\u{fffc}')
+                                .filter(|c| !matches!(**c, '\u{fffc}' | '\u{2060}'))
                                 .collect::<String>()
                                 .replace('\u{a0}', " "),
                         );
@@ -960,7 +1002,7 @@ impl Reader {
                 _ => {}
             }
         }
-        if !ctx.input(|i| i.focused) {
+        if !active || !ctx.input(|i| i.focused) {
             self.march = 0;
         }
         let pointer = ctx.input(|i| i.pointer.latest_pos()).or_else(|| {
@@ -1002,7 +1044,11 @@ impl Reader {
         );
         let track = height - 80.;
         let length = (track * size.y / (limit + size.y)).max(48.);
-        let progress_now = if limit > 0. { self.offset / limit } else { 1. };
+        let progress_now = if limit > 0. {
+            self.offset as f32 / limit
+        } else {
+            1.
+        };
         self.thumb = Rect::from_min_size(
             pos2(
                 screen.right() - 12.,
@@ -1017,7 +1063,8 @@ impl Reader {
                 && (press || double)
                 && !covered
             {
-                self.goal = self.offset;
+                self.goal = self.offset as f32;
+                self.offset = self.goal.into();
                 self.lead = self.offset;
                 self.trail = self.offset;
                 let foot = p.y >= seek_top;
@@ -1033,10 +1080,10 @@ impl Reader {
                             length / 2.
                         };
                         self.grip = Some(grip);
-                        (p.y - grip - screen.top() - 54.) / (track - length)
+                        (p.y - grip - screen.top() - 54.) / (track - length).max(1.)
                     };
-                    self.offset = share.clamp(0., 1.) * limit;
-                    self.goal = self.offset;
+                    self.goal = share.clamp(0., 1.) * limit;
+                    self.offset = self.goal.into();
                     self.lead = self.offset;
                     self.trail = self.offset;
                     self.instant = now;
@@ -1047,8 +1094,8 @@ impl Reader {
             }
             if !down && !press {
                 if (self.seeking || self.grip.is_some()) && release {
-                    let snap = edge(self.offset + lh / 2.);
-                    if (snap - self.offset).abs() < lh {
+                    let snap = edge(self.offset as f32 + lh / 2.);
+                    if (snap - self.offset as f32).abs() < lh {
                         self.goal = snap.clamp(0., limit);
                         self.pull = 14.;
                     }
@@ -1063,10 +1110,10 @@ impl Reader {
                 let share = if self.seeking {
                     (p.x - screen.left()) / width
                 } else {
-                    (p.y - self.grip.unwrap_or(0.) - screen.top() - 54.) / (track - length)
+                    (p.y - self.grip.unwrap_or(0.) - screen.top() - 54.) / (track - length).max(1.)
                 };
-                self.offset = share.clamp(0., 1.) * limit;
-                self.goal = self.offset;
+                self.goal = share.clamp(0., 1.) * limit;
+                self.offset = self.goal.into();
                 self.lead = self.offset;
                 self.trail = self.offset;
             }
@@ -1074,7 +1121,7 @@ impl Reader {
                 && self.selecting
                 && (down || press || double)
             {
-                let point = p - screen.min.to_vec2() + vec2(0., self.offset);
+                let point = p - screen.min.to_vec2() + vec2(0., self.offset as f32);
                 let b = page
                     .blocks
                     .iter()
@@ -1087,21 +1134,20 @@ impl Reader {
                     })
                     .unwrap();
                 let galley = ui.painter().layout_job((*b.job).clone());
-                let cursor =
-                    (b.start + galley.cursor_from_pos(point - b.pos).index).min(page.chars.len());
+                let local = point - b.pos - vec2(b.shift, 0.);
+                let cursor = (b.start + galley.cursor_from_pos(local).index).min(page.chars.len());
                 if press {
                     self.selection[0] = cursor;
                 }
                 self.selection[1] = cursor;
                 if double {
                     self.selection = [cursor; 2];
-                    while self.selection[0] > 0
-                        && page.chars[self.selection[0] - 1].is_alphanumeric()
-                    {
+                    let letter = |c: char| c.is_alphanumeric() || c == '\u{2060}';
+                    while self.selection[0] > 0 && letter(page.chars[self.selection[0] - 1]) {
                         self.selection[0] -= 1;
                     }
                     while self.selection[1] < page.chars.len()
-                        && page.chars[self.selection[1]].is_alphanumeric()
+                        && letter(page.chars[self.selection[1]])
                     {
                         self.selection[1] += 1;
                     }
@@ -1128,8 +1174,8 @@ impl Reader {
         }
         #[cfg(feature = "isolated")]
         if let Some(device) = self.probe {
-            self.offset = device / ratio;
-            self.goal = self.offset + 50.;
+            self.offset = (device / ratio).into();
+            self.goal = self.offset as f32 + 50.;
             self.lead = self.offset;
             self.trail = self.offset;
             self.pace = false;
@@ -1153,29 +1199,30 @@ impl Reader {
                     self.goal = snap.clamp(0., limit);
                 }
             }
-            let rest = (self.goal * ratio).round() / ratio;
+            let rest = f64::from((self.goal * ratio).round() / ratio);
             let start = self.offset;
             let mut veil = 0f32;
             if self.seeking || self.grip.is_some() {
                 veil = 1.;
-            } else if self.offset != self.goal || self.trail != self.goal {
-                let ease = 1. - (-self.pull * span).exp();
-                self.lead += ((rest - self.lead) * ease).clamp(-self.most * span, self.most * span);
+            } else if self.offset != f64::from(self.goal) || self.trail != f64::from(self.goal) {
+                let ease = f64::from(1. - (-self.pull * span).exp());
+                let most = f64::from(self.most * span);
+                self.lead += ((rest - self.lead) * ease).clamp(-most, most);
                 self.trail += (self.lead - self.trail) * ease;
                 let stride = (self.trail - self.offset) * ease;
-                let least = (24. * span).min((rest - self.offset).abs());
+                let least = f64::from(24. * span).min((rest - self.offset).abs());
                 self.offset += if stride.abs() < least {
                     least.copysign(rest - self.offset)
                 } else {
                     stride
                 };
-                veil = ((self.offset - start).abs() / span / 160.).min(1.);
+                veil = ((self.offset - start).abs() as f32 / span / 160.).min(1.);
                 if (self.offset - rest).abs() < 0.01
                     && (self.lead - rest).abs().max((self.trail - rest).abs()) < 4.
                 {
-                    self.offset = self.goal;
-                    self.lead = self.goal;
-                    self.trail = self.goal;
+                    self.offset = self.goal.into();
+                    self.lead = self.offset;
+                    self.trail = self.offset;
                 }
             }
             self.ghost += (veil - self.ghost) * (1. - (-24. * span).exp());
@@ -1237,13 +1284,13 @@ impl Reader {
         }
         let shade =
             Color32::from_rgba_unmultiplied(red, green, blue, (46. + 42. * flash).round() as u8);
-        let (base, drift) = if self.offset != self.goal {
-            let exact = self.offset * ratio;
-            (exact.floor(), exact - exact.floor())
+        let exact = self.offset * f64::from(ratio);
+        let (base, drift) = if self.offset != f64::from(self.goal) {
+            (exact.floor(), (exact - exact.floor()) as f32)
         } else {
-            ((self.offset * ratio).round(), 0.)
+            (exact.round(), 0.)
         };
-        let top = base / ratio;
+        let top = base as f32 / ratio;
         let fold = top + size.y;
         let cut = &lines[lines.partition_point(|l| l.bottom <= fold).min(count - 1)];
         let visible = if cut.top - 1. < fold
@@ -1282,7 +1329,7 @@ impl Reader {
             || near
             || down
             || previous != self.offset
-            || self.offset != self.goal
+            || self.offset != f64::from(self.goal)
             || hover.is_none()
             || ctx.input(|i| !i.focused || i.key_pressed(Key::Escape))
             || events.iter().any(|e| matches!(e, Event::MouseWheel { .. }))
@@ -1364,6 +1411,7 @@ impl Reader {
                         );
                     }
                 }
+                let pos = pos + vec2(b.shift, 0.);
                 let galley = p.layout_job((*b.job).clone());
                 let mut index = b.start;
                 for row in &galley.rows {
@@ -1377,14 +1425,19 @@ impl Reader {
                     {
                         let x = pos.x + row.pos.x;
                         static WORD: std::sync::LazyLock<regex::Regex> =
-                            std::sync::LazyLock::new(|| regex::Regex::new(r"[\w'’]").unwrap());
-                        let letter = |c: char| WORD.is_match(c.encode_utf8(&mut [0; 4]));
+                            std::sync::LazyLock::new(|| {
+                                regex::Regex::new(r"[\w'’\u{2060}]").unwrap()
+                            });
+                        let letter = |at: usize| {
+                            WORD.is_match(page.chars[at].encode_utf8(&mut [0; 4]))
+                                && page.raised.binary_search(&at).is_err()
+                        };
                         let mut start = index + row.char_at(pt.x - x).min(row.glyphs.len());
                         let mut stop = start;
-                        while start > b.start && letter(page.chars[start - 1]) {
+                        while start > b.start && letter(start - 1) {
                             start -= 1;
                         }
-                        while stop < page.chars.len() && letter(page.chars[stop]) {
+                        while stop < page.chars.len() && letter(stop) {
                             stop += 1;
                         }
                         if start < end
@@ -1392,7 +1445,10 @@ impl Reader {
                             && pt.x >= x + row.x_offset(start.saturating_sub(index)) - 3.
                             && pt.x <= x + row.x_offset(stop.min(end) - index) + 3.
                         {
-                            let raw = page.chars[start..stop].iter().collect::<String>();
+                            let raw = page.chars[start..stop]
+                                .iter()
+                                .filter(|c| **c != '\u{2060}')
+                                .collect::<String>();
                             let trimmed = raw.trim_matches(['\'', '’']);
                             if trimmed.len() >= 2
                                 && trimmed
@@ -1530,7 +1586,11 @@ impl Reader {
         let last = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
         self.drift = (drift > 0.).then_some((layer, first, last, -drift / ratio));
         self.images.retain(|name, _| shown.contains(name));
-        let progress = if limit > 0. { self.offset / limit } else { 1. };
+        let progress = if limit > 0. {
+            self.offset as f32 / limit
+        } else {
+            1.
+        };
         let left = page.blocks.iter().map(|b| b.pos.x).fold(f32::MAX, f32::min);
         painter.text(
             pos2(screen.left() + left.min(42.), screen.bottom() - 16.),
@@ -1611,12 +1671,17 @@ impl Reader {
             );
         }
         if let Some(start) = self.dirty {
-            if start.elapsed() >= Duration::from_millis(150) {
-                self.save(lib)?;
-            } else {
-                ctx.request_repaint_after(
-                    Duration::from_millis(150) - start.elapsed().min(Duration::from_millis(150)),
-                );
+            let due = self
+                .retry
+                .unwrap_or(start)
+                .max(start + Duration::from_millis(150));
+            if now < due {
+                ctx.request_repaint_after(due - now);
+            } else if let Err(e) = self.save(lib) {
+                ctx.request_repaint_after(Duration::from_secs(10));
+                if self.retry.replace(now + Duration::from_secs(10)).is_none() {
+                    return Err(e);
+                }
             }
         }
         Ok(())

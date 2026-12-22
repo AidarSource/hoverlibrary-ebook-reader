@@ -8,7 +8,7 @@ if (!$version -or ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne
 }
 $message = [IO.Path]::GetTempFileName()
 try {
-    $packages = @('HoverLibrary-Portable.zip', 'HoverLibrary-Setup.exe')
+    $packages = @('HoverLibrary-Windows-Setup.exe', 'HoverLibrary-Windows-Portable.zip')
     foreach ($archive in 'HoverLibrary-macOS.zip', 'HoverLibrary-Linux-x86_64.zip') {
         if (Test-Path -LiteralPath "$root/dist/$archive") {
             $packages += $archive

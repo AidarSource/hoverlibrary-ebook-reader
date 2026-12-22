@@ -22,7 +22,7 @@ mkdir -p "$trial/Contents/MacOS"
 sed -e "s/@VERSION@/$version/g" -e 's/HoverLibrary/HoverLibraryTrial/g' packaging/Info.plist > "$trial/Contents/Info.plist"
 cp "target/$host/release/hoverlibrary" "$trial/Contents/MacOS/HoverLibraryTrial"
 codesign --force --sign - "$trial"
-python3 packaging/smoke.py "$trial/Contents/MacOS/HoverLibraryTrial"
+HOVERLIBRARY_TRIAL="$trial/Contents/MacOS/HoverLibraryTrial" cargo test --release --locked --target "$host" trial_ -- --ignored --nocapture
 if [[ "${CI:-}" = true ]]; then
     sed -i '' 's/let linked = meta.is_symlink();/let linked = false;/' "$stage/src/library.rs"
     if cargo test --release --locked --features isolated --target "$host" --manifest-path "$stage/Cargo.toml" unix_rejects_links > "$stage/mutation.log" 2>&1; then
@@ -48,26 +48,7 @@ lipo -create target/{aarch64,x86_64}-apple-darwin/release/hoverlibrary -output "
 chmod 755 "$contents/MacOS/HoverLibrary"
 lipo "$contents/MacOS/HoverLibrary" -verify_arch arm64 x86_64
 
-python3 - "$icons" <<'PY'
-from pathlib import Path
-from struct import unpack_from
-import subprocess
-import sys
-
-ico = Path("icon.ico").read_bytes()
-images = {}
-for i in range(unpack_from("<H", ico, 4)[0]):
-    width, length, offset = unpack_from("<B7xII", ico, 6 + 16 * i)
-    images[width or 256] = ico[offset:offset + length]
-for size in (16, 32, 128, 256, 512):
-    for scale in (1, 2):
-        pixels = size * scale
-        suffix = "@2x" if scale == 2 else ""
-        path = Path(sys.argv[1]) / f"icon_{size}x{size}{suffix}.png"
-        path.write_bytes(images[min(256, pixels)])
-        if pixels > 256:
-            subprocess.run(["sips", "-z", str(pixels), str(pixels), path], check=True)
-PY
+HOVERLIBRARY_ICONSET="$icons" cargo test --release --locked --target "$host" windows_icon_fills_the_mac_icon_set
 iconutil -c icns "$icons" -o "$contents/Resources/HoverLibrary.icns"
 if [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
     codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$app"

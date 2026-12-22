@@ -17,16 +17,17 @@ use std::{
     collections::HashMap,
     env, fs,
     path::PathBuf,
-    sync::{LazyLock, mpsc},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 #[cfg(windows)]
 use std::{
     ptr,
-    sync::{
-        OnceLock,
-        atomic::{AtomicI32, Ordering::Relaxed},
-    },
+    sync::{OnceLock, atomic::AtomicI32},
 };
 use update::UpdateCheck;
 #[cfg(windows)]
@@ -238,7 +239,7 @@ struct App {
     updates: Option<UpdateCheck>,
     checking: Option<(mpsc::Receiver<UpdateCheck>, bool)>,
     update_notice: Option<(&'static str, Instant)>,
-    installing: Option<mpsc::Receiver<anyhow::Result<()>>>,
+    installing: Option<(mpsc::Receiver<anyhow::Result<()>>, Arc<AtomicU32>)>,
     home: PathBuf,
     lib: Option<Library>,
     reader: Option<Reader>,
@@ -261,8 +262,10 @@ struct App {
     textures: Vec<TextureHandle>,
     start: Instant,
     scroll: bool,
+    lettered: bool,
     levels: [f32; 3],
     origin: Option<Pos2>,
+    earlier: Option<Pos2>,
     atlas: usize,
     system_icons: bool,
     naming: Option<(i64, String, Instant, bool)>,
@@ -310,8 +313,10 @@ impl App {
             textures: vec![],
             start: Instant::now(),
             scroll: false,
+            lettered: false,
             levels: [0.; 3],
             origin: None,
+            earlier: None,
             atlas: 0,
             system_icons: false,
             naming: None,
@@ -343,7 +348,7 @@ fn main() -> anyhow::Result<()> {
         let token = args.next().and_then(|s| s.to_str()?.parse::<u64>().ok());
         let result = version
             .zip(token)
-            .is_some_and(|(v, token)| UpdateCheck::install(&v, Some(token)).is_ok());
+            .is_some_and(|(v, token)| UpdateCheck::install(&v, Some(token), &|_| {}).is_ok());
         std::process::exit(i32::from(!result));
     }
     #[cfg(windows)]
@@ -589,6 +594,11 @@ fn main() -> anyhow::Result<()> {
             }
             let ctx = &cc.egui_ctx;
             let mut fonts = FontDefinitions::default();
+            fonts
+                .families
+                .get_mut(&FontFamily::Proportional)
+                .unwrap()
+                .push("Hack".into());
             for (key, bytes) in [
                 (
                     "Inter",
@@ -849,7 +859,7 @@ impl eframe::App for App {
                 .accessibilityDisplayShouldReduceMotion();
         #[cfg(target_os = "linux")]
         let animate = true;
-        if let Some(rx) = &self.installing {
+        if let Some((rx, _)) = &self.installing {
             match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.installing = None;
@@ -903,7 +913,7 @@ impl eframe::App for App {
                 } = event
                 {
                     if *pressed {
-                        self.origin = Some(*pos);
+                        self.earlier = self.origin.replace(*pos);
                     } else {
                         released = Some(*pos);
                     }
@@ -1132,6 +1142,7 @@ impl eframe::App for App {
                 }
             };
         let closing = ctx.input(|i| i.viewport().close_requested());
+        let menu = Popup::is_any_open(ctx);
         let esc = ctx.input(|i| i.key_pressed(Key::Escape))
             && !self
                 .reader
@@ -1147,7 +1158,8 @@ impl eframe::App for App {
         let mut quit = false;
         let mut dismiss = false;
         let mut changed = false;
-        if active && ctx.input(|i| i.key_pressed(Key::F11) || esc && full) {
+        let leaves = esc && full && !menu && self.naming.is_none();
+        if active && (leaves || ctx.input(|i| i.key_pressed(Key::F11))) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
         if closing && let Some(lib) = &mut self.lib {
@@ -1186,11 +1198,11 @@ impl eframe::App for App {
             if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
                 let check = result.unwrap_or_else(|_| UpdateCheck {
                     available: self.updates.as_ref().and_then(|u| u.available.clone()),
-                    failed: true,
+                    failed: Some("Couldn’t check"),
                 });
                 if *manual {
-                    let label = if check.failed {
-                        "Couldn’t check"
+                    let label = if let Some(reason) = check.failed {
+                        reason
                     } else if check.available.is_some() {
                         "Update available"
                     } else {
@@ -1211,6 +1223,9 @@ impl eframe::App for App {
                 layer = ui.layer_id();
                 let Some(lib) = self.lib.as_mut() else { return };
                 if let Some(reader) = &mut self.reader {
+                    if active && !reader.panel {
+                        ctx.memory_mut(|m| m.stop_text_input());
+                    }
                     if active && !ctx.wants_keyboard_input() {
                         if esc && !full {
                             if reader.colors != 0 {
@@ -1228,7 +1243,7 @@ impl eframe::App for App {
                     let enabled = active && !ctx.wants_keyboard_input();
                     first_page = reader.page_is_new;
                     let inside = hover.filter(|p| screen.contains(*p));
-                    let near = inside.is_some_and(|p| {
+                    let near = snap_hover >= 0 || inside.is_some_and(|p| {
                         p.y < screen.top() + if self.revealed { 64. } else { 40. }
                     });
                     let greeting = reader.greeting && reader.opened.elapsed().as_secs_f32() < 2.5;
@@ -1255,7 +1270,10 @@ impl eframe::App for App {
                         if animate { 0.18 } else { 0. },
                         emath::easing::cubic_out,
                     );
+                    let settling = reader.opened.elapsed() < Duration::from_millis(500)
+                        && ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
                     let covered = edge_zone.is_some()
+                        || settling
                         || (self.revealed || opacity > 0.)
                             && ctx
                                 .input(|i| i.pointer.latest_pos())
@@ -1263,11 +1281,19 @@ impl eframe::App for App {
                     if let Err(e) = reader.show(ui, lib, &mut self.look, enabled, animate, covered)
                     {
                         if self.error.is_empty() {
-                            self.error = format!("Couldn’t open this book\n{e:#}");
+                            self.error = if first_page {
+                                format!("Couldn’t open this book\n{e:#}")
+                            } else {
+                                self.dialog = Dialog::Leave(false);
+                                format!("{e:#}")
+                            };
                         }
                         if first_page {
                             back = true;
                         }
+                    }
+                    if first_page {
+                        reader.opened = Instant::now();
                     }
                     if let Some((layer, first, last, dy)) = reader.drift.take() {
                         drifts.push((layer, first, last, vec2(0., dy)));
@@ -1947,7 +1973,8 @@ impl eframe::App for App {
                 if drag.drag_started() && !full && edge_zone.is_none() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-                if drag.double_clicked() && !full {
+                let settled = self.start.elapsed() > Duration::from_millis(500);
+                if drag.double_clicked() && !full && settled {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                 }
                 controls(
@@ -2047,7 +2074,11 @@ impl eframe::App for App {
                 }
                 let now = Instant::now();
                 let available = self.updates.as_ref().and_then(|u| u.available.as_ref());
-                let installing = self.installing.is_some();
+                let installing = self.installing.as_ref().map(|(_, done)| done.load(Relaxed));
+                let mut done = installing.unwrap_or(0) as f32;
+                if animate {
+                    done = ctx.animate_value_with_time(Id::new("update progress"), done, 0.25);
+                }
                 let check_label = if self.checking.as_ref().is_some_and(|(_, manual)| *manual) {
                     "Checking…"
                 } else if let Some((label, until)) = self.update_notice && until > now {
@@ -2124,6 +2155,11 @@ impl eframe::App for App {
                         p.rect_filled(place, 17, brown);
                     } else if name == "update" {
                         p.rect_filled(place, 14, CREAM);
+                        if installing.is_some() {
+                            let mut filled = place;
+                            filled.set_width(place.width() * done / 100.);
+                            p.with_clip_rect(filled).rect_filled(place, 14, Color32::from_rgb(226, 202, 166));
+                        }
                     }
                     if glow > 0. || press > 0. {
                         let tint = if filled { [255, 248, 236] } else { [103, 65, 33] };
@@ -2169,10 +2205,15 @@ impl eframe::App for App {
                         if let Some(version) = available {
                             let p = p.with_clip_rect(place);
                             p.text(place.center() - vec2(0., 9.), Align2::CENTER_CENTER,
-                                if installing { "Updating…".to_owned() } else { format!("v{version} available") },
+                                match installing {
+                                    None => format!("v{version} available"),
+                                    Some(0) => "Preparing…".into(),
+                                    Some(..90) => "Downloading…".into(),
+                                    _ => "Installing…".into(),
+                                },
                                 FontId::proportional(12.), dust);
                             p.text(place.center() + vec2(0., 8.), Align2::CENTER_CENTER,
-                                if installing { "Please wait" } else { "Update and restart" }, lettering, Color32::from_rgb(116, 71, 44));
+                                if installing.is_some() { format!("{done:.0}%") } else { "Update and restart".into() }, lettering, Color32::from_rgb(116, 71, 44));
                         }
                     } else {
                         p.text(
@@ -2190,11 +2231,17 @@ impl eframe::App for App {
                             if let Some(version) = available.cloned() && self.checking.is_none() && self.naming.is_none() && !closing {
                                 let wake = ctx.clone();
                                 let (tx, rx) = mpsc::channel();
+                                let progress = Arc::new(AtomicU32::new(0));
+                                let seen = progress.clone();
                                 if std::thread::Builder::new().spawn(move || {
-                                    let _ = tx.send(UpdateCheck::install(&version, None));
+                                    let _ = tx.send(UpdateCheck::install(&version, None, &|done| {
+                                        if seen.swap(done, Relaxed) != done {
+                                            wake.request_repaint();
+                                        }
+                                    }));
                                     wake.request_repaint();
                                 }).is_ok() {
-                                    self.installing = Some(rx);
+                                    self.installing = Some((rx, progress));
                                 } else {
                                     self.error = "Couldn’t start the update.".into();
                                 }
@@ -2301,7 +2348,7 @@ impl eframe::App for App {
                     }
                 };
                 let now = Instant::now();
-                if active && !Popup::is_any_open(ctx) {
+                if active && !menu {
                     let current = lib
                         .books
                         .iter()
@@ -2314,6 +2361,7 @@ impl eframe::App for App {
                                 Event::Key {
                                     key,
                                     pressed: true,
+                                    repeat,
                                     modifiers,
                                     ..
                                 } if !modifiers.any() && self.naming.is_none() => {
@@ -2340,7 +2388,7 @@ impl eframe::App for App {
                                         Key::End => index = count - 1,
                                         Key::Home => index = 0,
                                         Key::Enter => {
-                                            if current.is_some() || wide {
+                                            if !*repeat && (current.is_some() || wide) {
                                                 open = Some(lib.books[index].id);
                                             }
                                             continue;
@@ -2360,6 +2408,7 @@ impl eframe::App for App {
                                                 false,
                                             ));
                                             self.fade.clear();
+                                            self.scroll = true;
                                             continue;
                                         }
                                         _ => continue,
@@ -2422,7 +2471,7 @@ impl eframe::App for App {
                     pos2(view.right() - 6., view.bottom() - 3.),
                 );
                 let handle = (thumb_track.height() * view.height() / content.max(1.))
-                    .clamp(44., thumb_track.height());
+                    .clamp(44., thumb_track.height().max(44.));
                 if most > 0. {
                     let rail = ui.interact(
                         Rect::from_min_max(
@@ -2512,7 +2561,15 @@ impl eframe::App for App {
                         Color32::from_rgb(205, 190, 164),
                     );
                 }
-                let pointer = hover.filter(|p| view.contains(*p) && edge_zone.is_none());
+                let pointer = hover
+                    .filter(|p| active && !menu && view.contains(*p) && edge_zone.is_none());
+                let again = ctx.input(|i| {
+                    i.pointer.button_double_clicked(PointerButton::Primary)
+                        || i.pointer.button_triple_clicked(PointerButton::Primary)
+                }) && self
+                    .earlier
+                    .zip(origin)
+                    .is_some_and(|(a, b)| a.distance(b) < 6.);
                 let held = ctx.input(|i| i.pointer.primary_down());
                 let mut highlighted = None;
                 let mut finish = None;
@@ -2522,9 +2579,22 @@ impl eframe::App for App {
                 for (index, book) in lib.books.iter().enumerate() {
                     let item = spot(index).translate(view.min.to_vec2() - vec2(0., scrolled));
                     let layer = ui.layer_id();
+                    let editing = self.naming.as_ref().filter(|n| n.0 == book.id);
+                    let label = item.top() + if wide && index == 0 { 84. } else { 255. };
+                    if !self.shelf.4
+                        && (label + 30. < view.top() || label > view.bottom())
+                        && let Some((_, text, ..)) = editing
+                    {
+                        let name = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        finish = Some(
+                            (!name.is_empty() && name != book.title)
+                                .then(|| (book.id, name, item.intersect(view))),
+                        );
+                    }
                     if item.bottom() < view.top() - 8. || item.top() > view.bottom() + 8. {
                         continue;
                     }
+                    let clickable = active && !menu && editing.is_none() && edge_zone.is_none();
                     visible.push(book.id);
                     let large = wide && index == 0;
                     let panel = Rect::from_min_size(
@@ -2559,7 +2629,7 @@ impl eframe::App for App {
                     } else {
                         response
                     };
-                    let toggle = tap(dots) && active && edge_zone.is_none();
+                    let toggle = tap(dots) && clickable;
                     if toggle && let Some(p) = released {
                         ctx.data_mut(|d| d.insert_temp(response.id.with("at"), p));
                     }
@@ -2627,6 +2697,7 @@ impl eframe::App for App {
                                                     false,
                                                 ));
                                                 self.fade.clear();
+                                                self.scroll = true;
                                             }
                                             _ => {
                                                 self.dialog =
@@ -2643,8 +2714,8 @@ impl eframe::App for App {
                     }
                     if tap(zone)
                         && !tap(dots)
-                        && active
-                        && edge_zone.is_none()
+                        && clickable
+                        && !again
                         && released.is_some_and(|p| view.contains(p))
                     {
                         open = Some(book.id);
@@ -2854,7 +2925,7 @@ impl eframe::App for App {
                             job.wrap = text::TextWrapping {
                                 max_width: 126. * k,
                                 max_rows: (145. / 24.) as usize,
-                                break_anywhere: true,
+                                break_anywhere: false,
                                 overflow_character: Some('…'),
                             };
                             p.galley(cover.min + vec2(18., 30.) * k, p.layout_job(job), Color32::WHITE);
@@ -3097,8 +3168,9 @@ impl eframe::App for App {
                         v.text_cursor.on_duration = 0.53;
                         v.text_cursor.off_duration = 0.53;
                         v.override_text_color = Some(ink);
-                        let id = Id::new(("rename", book.id));
-                        let fresh = TextEdit::load_state(ctx, id).is_none();
+                        let id = Id::new(("rename", book.id, *since));
+                        let earlier = TextEdit::load_state(ctx, id);
+                        let fresh = earlier.is_none();
                         let output = TextEdit::singleline(text)
                             .id(id)
                             .font(FontId::new(
@@ -3121,6 +3193,14 @@ impl eframe::App for App {
                             )));
                             state.clone().store(ctx, id);
                             output.response.request_focus();
+                        } else if ctx.input(|i| {
+                            i.pointer.button_down(PointerButton::Secondary)
+                                || i.pointer.button_released(PointerButton::Secondary)
+                        }) {
+                            state
+                                .cursor
+                                .set_char_range(earlier.and_then(|s| s.cursor.char_range()));
+                            state.clone().store(ctx, id);
                         }
                         let range = state.cursor.char_range();
                         let chosen = range.map_or(0..0, |r| {
@@ -3197,7 +3277,10 @@ impl eframe::App for App {
                                 state.clone().store(ctx, id);
                             }
                             Some(1) => ctx.copy_text(picked.clone()),
-                            Some(2) => ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
+                            Some(2) => {
+                                output.response.request_focus();
+                                ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+                            }
                             Some(4) => {
                                 state.cursor.set_char_range(Some(text::CCursorRange::two(
                                     text::CCursor::new(0),
@@ -3293,20 +3376,25 @@ impl eframe::App for App {
             self.update_notice = None;
             let _ = std::thread::Builder::new().spawn(move || {
                 let check = UpdateCheck::check(&home, || {
+                    use ureq::Error;
                     if cfg!(any(test, all(unix, feature = "isolated"))) {
-                        return None;
+                        return Err("No internet");
                     }
                     let url = "https://api.github.com/repos/AidarSource/hoverlibrary-ebook-reader/releases/latest";
                     CLIENT.get(url)
                         .header("Accept", "application/vnd.github+json")
                         .header("User-Agent", "HoverLibrary")
                         .call()
-                        .ok()?
-                        .body_mut()
-                        .with_config()
-                        .limit(1024 * 1024)
-                        .read_to_string()
-                        .ok()
+                        .and_then(|mut res| {
+                            res.body_mut().with_config().limit(1024 * 1024).read_to_string()
+                        })
+                        .map_err(|e| match e {
+                            Error::HostNotFound
+                            | Error::ConnectionFailed
+                            | Error::Io(_)
+                            | Error::Timeout(_) => "No internet",
+                            _ => "Couldn’t check",
+                        })
                 });
                 let _ = tx.send(check);
                 wake.request_repaint();
@@ -3368,13 +3456,19 @@ impl eframe::App for App {
                 "Select Folder",
                 false,
             )),
-            Dialog::Delete(_, name) => Some((
-                format!("Delete “{name}”?"),
-                delete_text.into(),
-                None,
-                "Delete",
-                true,
-            )),
+            Dialog::Delete(_, name) => {
+                let mut short: String = name.chars().take(200).collect();
+                if short.len() < name.len() {
+                    short.push('…');
+                }
+                Some((
+                    format!("Delete “{short}”?"),
+                    delete_text.into(),
+                    None,
+                    "Delete",
+                    true,
+                ))
+            }
             Dialog::None => None,
         };
         if let Some((question, details, cancel_text, agree, danger)) = alert {
@@ -3409,9 +3503,13 @@ impl eframe::App for App {
                     "error"
                 },
             );
-            let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+            let enter = !active && ctx.input(|i| i.key_pressed(Key::Enter));
             let mut accepted = false;
-            let mut rejected = esc;
+            let mut rejected = !active && esc;
+            let settled = self
+                .shown
+                .get(&LayerId::new(Order::Foreground, id))
+                .is_some_and(|s| s.1.elapsed() > Duration::from_millis(500));
             Modal::new(id)
                 .backdrop_color(Color32::TRANSPARENT)
                 .frame(Frame::NONE)
@@ -3683,7 +3781,11 @@ impl eframe::App for App {
                                             Color32::from_rgb(138, 90, 59)
                                         };
                                         ui.painter().rect_filled(rect, tall / 2., fill);
-                                        if !confirm && danger {
+                                        if response.has_focus()
+                                            || !confirm
+                                                && danger
+                                                && ctx.memory(|m| m.focused().is_none())
+                                        {
                                             ui.painter().rect_stroke(
                                                 rect,
                                                 tall / 2.,
@@ -3705,7 +3807,10 @@ impl eframe::App for App {
                                                 umber
                                             },
                                         );
-                                        if response.clicked() || tap(rect) {
+                                        if !active
+                                            && (settled || !danger || !confirm)
+                                            && (response.clicked() || tap(rect))
+                                        {
                                             if confirm {
                                                 accepted = true;
                                             } else {
@@ -3782,6 +3887,7 @@ impl eframe::App for App {
                         self.lib = Some(lib);
                         self.covers.clear();
                         self.selected = None;
+                        self.lettered = false;
                         self.epoch += 1;
                         dismiss = true;
                     }
@@ -3809,58 +3915,6 @@ impl eframe::App for App {
             if let Some(id) = open {
                 match Reader::open(lib, id) {
                     Ok(reader) => {
-                        #[cfg(windows)]
-                        let font_dir =
-                            env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"));
-                        #[cfg(target_os = "macos")]
-                        let font_dir = Some(PathBuf::from("/System/Library/Fonts"));
-                        #[cfg(target_os = "linux")]
-                        let font_dir = Some(PathBuf::from("/usr/share/fonts/opentype/noto"));
-                        if let Some(font_dir) = font_dir {
-                            #[cfg(windows)]
-                            let fonts = [
-                                ("YuGothR.ttc", '\u{3040}'..='\u{30ff}'),
-                                ("msyh.ttc", '\u{3400}'..='\u{9fff}'),
-                                ("malgun.ttf", '\u{ac00}'..='\u{d7af}'),
-                            ];
-                            #[cfg(target_os = "macos")]
-                            let fonts = [
-                                ("ヒラギノ角ゴシック W3.ttc", '\u{3040}'..='\u{30ff}'),
-                                ("PingFang.ttc", '\u{3400}'..='\u{9fff}'),
-                                ("AppleSDGothicNeo.ttc", '\u{ac00}'..='\u{d7af}'),
-                            ];
-                            #[cfg(target_os = "linux")]
-                            let fonts = [
-                                ("NotoSansCJK-Regular.ttc", '\u{3040}'..='\u{30ff}'),
-                                ("NotoSansCJK-Regular.ttc", '\u{3400}'..='\u{9fff}'),
-                                ("NotoSansCJK-Regular.ttc", '\u{ac00}'..='\u{d7af}'),
-                            ];
-                            for (name, range) in fonts {
-                                if reader.src.chars().any(|c| range.contains(&c))
-                                    && !ctx.fonts(|f| {
-                                        f.lock().fonts.definitions().font_data.contains_key(name)
-                                    })
-                                    && let Ok(bytes) = fs::read(font_dir.join(name))
-                                {
-                                    let families = ["Regular", "Bold", "Italic", "BoldItalic"]
-                                        .into_iter()
-                                        .map(|s| FontFamily::Name(s.into()))
-                                        .chain([FontFamily::Proportional])
-                                        .map(|family| epaint::text::InsertFontFamily {
-                                            family,
-                                            priority: epaint::text::FontPriority::Lowest,
-                                        })
-                                        .collect();
-                                    ctx.add_font(epaint::text::FontInsert::new(
-                                        name,
-                                        FontData::from_owned(bytes),
-                                        families,
-                                    ));
-                                    #[cfg(target_os = "linux")]
-                                    break;
-                                }
-                            }
-                        }
                         self.reader = Some(reader);
                         self.revealed = false;
                         self.fade_time = 0.24;
@@ -3945,6 +3999,116 @@ impl eframe::App for App {
                     self.error = format!("Couldn’t add {} books\n{details}", errors.len());
                 }
             }
+            let typed = self.naming.as_ref().map_or("", |n| n.1.as_str());
+            if changed || !self.lettered || !typed.is_ascii() {
+                self.lettered = true;
+                let folder = lib.folder.to_string_lossy();
+                let page = self
+                    .reader
+                    .as_ref()
+                    .filter(|_| open.is_some())
+                    .map_or("", |r| r.src.as_str());
+                #[cfg(windows)]
+                let font_dir = env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"));
+                #[cfg(target_os = "macos")]
+                let font_dir = Some(PathBuf::from("/System/Library/Fonts"));
+                #[cfg(target_os = "linux")]
+                let font_dir = Some(PathBuf::from("/usr/share/fonts"));
+                if let Some(font_dir) = font_dir {
+                    #[cfg(windows)]
+                    let fonts = [
+                        ("YuGothR.ttc", '\u{3040}'..='\u{30ff}'),
+                        ("msyh.ttc", '\u{3400}'..='\u{9fff}'),
+                        ("malgun.ttf", '\u{ac00}'..='\u{d7af}'),
+                        ("segoeui.ttf", '\u{250}'..='\u{36f}'),
+                        ("segoeui.ttf", '\u{531}'..='\u{10ff}'),
+                        ("seguisym.ttf", '\u{2016}'..='\u{2bff}'),
+                    ];
+                    #[cfg(target_os = "macos")]
+                    let fonts = [
+                        ("ヒラギノ角ゴシック W3.ttc", '\u{3040}'..='\u{30ff}'),
+                        ("PingFang.ttc", '\u{3400}'..='\u{9fff}'),
+                        ("Hiragino Sans GB.ttc", '\u{3400}'..='\u{9fff}'),
+                        ("Supplemental/Arial Unicode.ttf", '\u{3400}'..='\u{9fff}'),
+                        ("AppleSDGothicNeo.ttc", '\u{ac00}'..='\u{d7af}'),
+                        ("Supplemental/Arial Unicode.ttf", '\u{250}'..='\u{2bff}'),
+                    ];
+                    #[cfg(target_os = "linux")]
+                    let fonts = [
+                        (
+                            "opentype/noto/NotoSansCJK-Regular.ttc",
+                            '\u{3040}'..='\u{30ff}',
+                        ),
+                        (
+                            "opentype/noto/NotoSansCJK-Regular.ttc",
+                            '\u{3400}'..='\u{9fff}',
+                        ),
+                        (
+                            "opentype/noto/NotoSansCJK-Regular.ttc",
+                            '\u{ac00}'..='\u{d7af}',
+                        ),
+                        ("truetype/dejavu/DejaVuSans.ttf", '\u{250}'..='\u{2bff}'),
+                    ];
+                    let mut faces = vec![FontId::proportional(13.)];
+                    let reading = FontFamily::Name("Regular".into());
+                    if ctx.fonts(|f| f.families().contains(&reading)) {
+                        faces.push(FontId::new(13., reading));
+                    }
+                    let mut loaded: Vec<&str> = ctx.fonts(|f| {
+                        let state = f.lock();
+                        let data = &state.fonts.definitions().font_data;
+                        let names = fonts.iter().map(|font| font.0);
+                        names.filter(|name| data.contains_key(*name)).collect()
+                    });
+                    for (name, range) in &fonts {
+                        let covered = fonts.iter().any(|(other, letters)| {
+                            (other == name || letters == range) && loaded.contains(other)
+                        });
+                        let mut words = page
+                            .chars()
+                            .chain(typed.chars())
+                            .chain(folder.chars())
+                            .chain(
+                                lib.books
+                                    .iter()
+                                    .flat_map(|b| b.title.chars().chain(b.author.chars())),
+                            );
+                        if !covered
+                            && words.any(|c| {
+                                range.contains(&c)
+                                    && !ctx.fonts(|f| faces.iter().all(|id| f.has_glyph(id, c)))
+                            })
+                            && let Ok(bytes) = fs::read(font_dir.join(name))
+                        {
+                            loaded.push(name);
+                            let families = [
+                                "Regular",
+                                "Bold",
+                                "Italic",
+                                "BoldItalic",
+                                "Inter",
+                                "Medium",
+                                "SemiBold",
+                                "Strong",
+                                "Display",
+                            ]
+                            .into_iter()
+                            .map(|s| FontFamily::Name(s.into()))
+                            .chain([FontFamily::Proportional])
+                            .map(|family| epaint::text::InsertFontFamily {
+                                family,
+                                priority: epaint::text::FontPriority::Lowest,
+                            })
+                            .collect();
+                            ctx.add_font(epaint::text::FontInsert::new(
+                                name,
+                                FontData::from_owned(bytes),
+                                families,
+                            ));
+                        }
+                    }
+                }
+            }
         }
         if dismiss {
             self.dialog = Dialog::None;
@@ -3956,6 +4120,7 @@ impl eframe::App for App {
         if changed {
             self.fade.clear();
             let area = self.fade_area.take();
+            self.start = Instant::now();
             if animate {
                 self.fade = ctx.graphics(|g| {
                     g.get(layer)
@@ -3967,7 +4132,6 @@ impl eframe::App for App {
                         shape.clip_rect = shape.clip_rect.intersect(area);
                     }
                 }
-                self.start = Instant::now();
             }
             ctx.request_repaint();
         } else if !self.fade.is_empty() {

@@ -2,6 +2,8 @@
 
 HoverLibrary is an EPUB and FB2 ebook reader with a built-in English dictionary. Hover over a word to see definitions and examples without leaving the page.
 
+**Windows:** open the [latest release](https://github.com/AidarSource/hoverlibrary-ebook-reader/releases/latest) and download `HoverLibrary-Windows-Setup.exe`. The macOS app and the Linux beta are on the same page.
+
 ## Screenshots
 
 ### Library
@@ -25,22 +27,22 @@ HoverLibrary is an EPUB and FB2 ebook reader with a built-in English dictionary.
 | Platform | Status |
 | --- | --- |
 | Windows x64 | ✅ Supported |
-| Linux x86-64 | Preview, tested on Debian 12 with X11 |
-| macOS, Apple silicon and Intel | Preview, native verification pending |
+| macOS 11 or newer, Apple silicon and Intel | ✅ Supported |
+| Linux x86-64 | Beta, for Ubuntu 22.04, Debian 12 and newer. See [other distributions](#install-on-linux-x86-64). |
 
 ## Features
 
 - Read offline and resume where you left off.
-- Use bundled and cached definitions offline. For other words, the app checks Cambridge Dictionary, then dictionaryapi.dev.
+- Use bundled and cached definitions offline. For other words, the app checks Cambridge Dictionary, then dictionaryapi.dev. Without a connection, the popup asks you to connect to the internet.
 - Press `Alt+X` to turn hover lookup on or off.
 - Adjust text size, margins, page color and text color.
 
 ## Install on Windows x64
 
-Choose a download from **Releases** on GitHub.
+Download one of these files from the [latest release](https://github.com/AidarSource/hoverlibrary-ebook-reader/releases/latest). Most people need the installer.
 
-- **Installer** - Run `HoverLibrary-Setup.exe` and choose a location. Setup adds a Start Menu shortcut.
-- **Portable** - Extract `HoverLibrary-Portable.zip` and run `HoverLibrary.exe`. For Windows Search, run `Start Menu Shortcut.cmd` and type `A`.
+- **Installer** - Run `HoverLibrary-Windows-Setup.exe`, approve the administrator prompt and choose a location. Setup installs HoverLibrary for everyone on the PC and adds a Start Menu shortcut.
+- **Portable** - Extract `HoverLibrary-Windows-Portable.zip` and run `HoverLibrary.exe`. For Windows Search, run `Start Menu Shortcut.cmd` and type `A`.
 
 On first launch, select an empty folder for your books or open an existing library.
 
@@ -54,13 +56,15 @@ The reader keeps the top-right window controls. Use Option+X for the hover dicti
 
 ## Install on Linux x86-64
 
+The Linux version is in beta. It runs on Ubuntu 22.04 or newer and Debian 12 or newer. Other x86-64 distributions with glibc 2.35 or newer and OpenSSL 3, such as current Fedora, Linux Mint and Arch Linux, should also work. Alpine Linux and ARM computers are not supported.
+
 Extract `HoverLibrary-Linux-x86_64.zip` to a writable directory and run `./HoverLibrary/HoverLibrary`. Use a desktop with OpenGL and an XDG desktop portal for file selection. HoverLibrary stores its settings and cache in `$XDG_DATA_HOME/HoverLibrary`, defaulting to `~/.local/share/HoverLibrary`.
 
 ## Updates
 
 Starting with v1.0.3, the Library header shows your version. HoverLibrary checks GitHub for a stable release in the background each time it starts. Select **Check for updates** to check again at any time. The request includes no book or library data.
 
-Select **Update and restart** to download and verify the signed package. Windows and Linux replace the running executable. Windows may request administrator approval for a protected folder. On macOS, the app verifies and swaps the whole bundle in its current folder. The reader restarts at the library.
+Select **Update and restart** to download and verify the signed package. The button shows live progress. Windows and Linux replace the running executable. Windows may request administrator approval for a protected folder. On macOS, the app verifies and swaps the whole bundle in its current folder. The reader restarts at the library.
 
 For v1.0.2 and earlier, close HoverLibrary and upgrade manually once using the installer or the portable ZIP.
 
@@ -73,7 +77,7 @@ cargo build --release --locked
 .\target\release\hoverlibrary.exe
 ```
 
-On macOS, install Xcode, Python 3 and Rust stable through rustup. Run `bash packaging/macos.sh` from the project root to test the app and build the universal ZIP.
+On macOS, install Xcode and Rust stable through rustup. Run `bash packaging/macos.sh` from the project root to test the app and build the universal ZIP.
 
 On x86-64 Linux, install the [build dependencies](packaging/README.md#linux) and run `bash packaging/linux.sh`.
 

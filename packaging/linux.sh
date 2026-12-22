@@ -16,7 +16,7 @@ trap 'rm -rf "$stage"' EXIT
 cp -R src fonts build.rs icon.ico Cargo.toml Cargo.lock "$stage/"
 cargo build --release --locked --features isolated --manifest-path "$stage/Cargo.toml"
 cp target/release/hoverlibrary "$stage/Rust Trial"
-LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 packaging/smoke.py "$stage/Rust Trial"
+HOVERLIBRARY_TRIAL="$stage/Rust Trial" LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a cargo test --release --locked trial_ -- --ignored --nocapture
 cargo build --release --locked
 mkdir -p "$stage/HoverLibrary" dist
 install -m755 target/release/hoverlibrary "$stage/HoverLibrary/HoverLibrary"
