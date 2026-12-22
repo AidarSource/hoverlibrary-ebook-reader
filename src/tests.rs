@@ -4793,9 +4793,14 @@ fn windows_build_needs_no_extra_runtime() {
 #[test]
 fn start_menu_shortcut_works_in_any_folder() {
     use std::{
-        os::windows::{ffi::OsStrExt, process::CommandExt},
+        ffi::OsString,
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            process::CommandExt,
+        },
         process::Command,
     };
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
     let source = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packaging/Start Menu Shortcut.cmd"),
     )
@@ -4804,10 +4809,12 @@ fn start_menu_shortcut_works_in_any_folder() {
     assert!(source.contains(programs) && source.is_ascii());
     assert_eq!(source.matches('\n').count(), source.matches("\r\n").count());
     let source = source.replace(programs, "$env:HL_TEST_DIR");
-    let temp = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let full = fs::canonicalize(home.path()).unwrap();
+    let temp = PathBuf::from(full.to_str().unwrap().trim_start_matches(r"\\?\"));
     std::thread::scope(|scope| {
         for name in ["HoverLibrary", "Bob's & Co 100% (1)", "Әйгерім 日本"] {
-            let (source, temp) = (&source, temp.path());
+            let (source, temp) = (&source, &temp);
             scope.spawn(move || {
                 let menu = temp.join(format!("menu {name}"));
                 fs::create_dir(&menu).unwrap();
@@ -4816,8 +4823,14 @@ fn start_menu_shortcut_works_in_any_folder() {
                     let folder = temp.join(format!("{name} {copy}"));
                     fs::create_dir(&folder).unwrap();
                     fs::write(folder.join("Start Menu Shortcut.cmd"), source).unwrap();
-                    let run = |action: &str| {
-                        Command::new(folder.join("Start Menu Shortcut.cmd"))
+                    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+                    let mut short = [0u16; 1024];
+                    let length =
+                        unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), 1024) };
+                    assert!((1..1024).contains(&length), "{name}");
+                    let short = PathBuf::from(OsString::from_wide(&short[..length as usize]));
+                    let run = |start: &PathBuf, action: &str| {
+                        Command::new(start.join("Start Menu Shortcut.cmd"))
                             .arg(action)
                             .env("HL_TEST_DIR", &menu)
                             .creation_flags(0x0800_0000)
@@ -4825,22 +4838,42 @@ fn start_menu_shortcut_works_in_any_folder() {
                             .unwrap()
                     };
                     if copy == "second" {
-                        assert!(!run("R").status.success() && link.exists(), "{name}");
+                        for start in [&folder, &short] {
+                            let done = run(start, "R");
+                            assert!(
+                                !done.status.success() && link.exists(),
+                                "{start:?} {done:?}"
+                            );
+                        }
                         continue;
                     }
-                    assert!(!run("A").status.success() && !link.exists(), "{name}");
+                    let done = run(&folder, "A");
+                    assert!(!done.status.success() && !link.exists(), "{name} {done:?}");
                     let exe = folder.join("HoverLibrary.exe");
                     fs::write(&exe, "app").unwrap();
-                    assert!(run("A").status.success(), "{name}");
                     let target: Vec<u8> = exe
                         .as_os_str()
                         .encode_wide()
                         .flat_map(u16::to_le_bytes)
                         .collect();
-                    let saved = fs::read(&link).unwrap();
-                    assert!(saved.windows(target.len()).any(|w| w == target), "{name}");
-                    assert!(run("R").status.success() && !link.exists(), "{name}");
-                    assert!(run("A").status.success() && link.exists(), "{name}");
+                    for (add, remove) in [
+                        (&folder, &folder),
+                        (&short, &short),
+                        (&folder, &short),
+                        (&short, &folder),
+                    ] {
+                        let done = run(add, "A");
+                        assert!(done.status.success(), "{add:?} {done:?}");
+                        let saved = fs::read(&link).unwrap();
+                        assert!(saved.windows(target.len()).any(|w| w == target), "{add:?}");
+                        let done = run(remove, "R");
+                        assert!(
+                            done.status.success() && !link.exists(),
+                            "{remove:?} {done:?}"
+                        );
+                    }
+                    let done = run(&short, "A");
+                    assert!(done.status.success() && link.exists(), "{name} {done:?}");
                 }
             });
         }
