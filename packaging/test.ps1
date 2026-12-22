@@ -43,7 +43,7 @@ foreach ($task in '/TASKS=""','/TASKS=desktopicon') {
     'sample' | Set-Content "$installed/sample.fb2"
 }
 $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${id}_is1"
-New-Item $key | Out-Null
+New-Item $key -Force | Out-Null
 try {
     foreach ($place in 'Moved Location','Moved Location') {
         Set-ItemProperty $key UninstallString "`"$installed\unins000.exe`""

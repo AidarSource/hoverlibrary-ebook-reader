@@ -4936,6 +4936,8 @@ fn windows_setup_always_installs_for_all_users() {
     assert!(code.contains(r"RegQueryStringValue(HKCU, "));
     assert!(code.contains("ExecAsOriginalUser(Earlier, "));
     assert!(!code.contains(" Exec("));
+    let checks = fs::read_to_string(root.join("packaging/test.ps1")).unwrap();
+    assert!(checks.contains("New-Item $key -Force"));
 }
 
 #[test]
