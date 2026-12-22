@@ -851,7 +851,7 @@ impl eframe::App for App {
             unsafe {
                 SystemParametersInfoW(0x1042, 0, ptr::addr_of_mut!(animations).cast(), 0);
             }
-            animations != 0
+            cfg!(test) || animations != 0
         };
         #[cfg(target_os = "macos")]
         let animate = cfg!(test)
