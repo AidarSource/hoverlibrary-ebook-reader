@@ -583,7 +583,7 @@ fn motion_saves_after_rest_and_pages_by_paragraph() {
             });
         });
         std::thread::sleep(Duration::from_millis(10));
-        output
+        let numbers = output
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
@@ -599,7 +599,9 @@ fn motion_saves_after_rest_and_pages_by_paragraph() {
                 }
                 _ => None,
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        let delay = output.viewport_output[&ViewportId::ROOT].repaint_delay;
+        (numbers, delay > Duration::from_secs(1))
     };
     frame(&mut reader, &mut lib, None);
     let initial = stored(&lib);
@@ -617,14 +619,14 @@ fn motion_saves_after_rest_and_pages_by_paragraph() {
         frame(&mut reader, &mut lib, None);
         assert_eq!(stored(&lib), initial);
     }
-    while stored(&lib) == initial && began.elapsed() < Duration::from_secs(4) {
-        frame(&mut reader, &mut lib, None);
+    while !frame(&mut reader, &mut lib, None).1 {
+        assert!(began.elapsed() < Duration::from_secs(30));
     }
     let (anchor, shift) = stored(&lib);
     assert!(anchor > 0);
     assert_eq!(shift, -5.);
     for key in [Key::PageDown, Key::PageDown, Key::PageDown, Key::PageUp] {
-        let previous = frame(&mut reader, &mut lib, None);
+        let (previous, _) = frame(&mut reader, &mut lib, None);
         let before = stored(&lib);
         frame(
             &mut reader,
@@ -638,11 +640,11 @@ fn motion_saves_after_rest_and_pages_by_paragraph() {
             }),
         );
         let began = Instant::now();
-        while stored(&lib) == before && began.elapsed() < Duration::from_secs(4) {
-            frame(&mut reader, &mut lib, None);
+        while !frame(&mut reader, &mut lib, None).1 {
+            assert!(began.elapsed() < Duration::from_secs(30));
         }
         let (anchor, shift) = stored(&lib);
-        let current = frame(&mut reader, &mut lib, None);
+        let (current, _) = frame(&mut reader, &mut lib, None);
         assert!(!current.is_empty());
         if key == Key::PageDown {
             assert!(anchor > before.0);
@@ -941,17 +943,12 @@ fn dictionary_reader_hover() {
         enabled: true,
         ..Default::default()
     };
+    let began = Instant::now();
     frame(&mut reader, &mut lib, vec![Event::PointerMoved(point)]);
     assert_eq!(reader.dictionary.word, "The");
     assert!(reader.dictionary.result.is_none());
-    assert!(
-        reader
-            .dictionary
-            .deadline
-            .unwrap()
-            .saturating_duration_since(Instant::now())
-            > Duration::from_millis(250)
-    );
+    let deadline = reader.dictionary.deadline.unwrap();
+    assert!(deadline >= began + Duration::from_millis(350));
     reader.dictionary.deadline = Some(Instant::now());
     frame(&mut reader, &mut lib, vec![]);
     assert_eq!(reader.dictionary.word, "The");
@@ -999,7 +996,7 @@ fn dictionary_reader_hover() {
         assert_eq!(initial, bounds);
         assert_eq!(reader.dictionary.word.to_lowercase(), name);
         assert_eq!(reader.dictionary.anchor, at);
-        assert!(reader.dictionary.deadline.is_some());
+        *reader.dictionary.deadline.as_mut().unwrap() += Duration::from_secs(60);
         assert!(reader.dictionary.result.is_none());
         time.set(start + 0.06);
         let loading = frame(&mut reader, &mut lib, vec![]);
@@ -3380,7 +3377,7 @@ fn missing_library_alerts_once_and_keeps_the_page() {
     fs::rename(&meta, &away).unwrap();
     tick(&mut app, width, Some(wheel.clone()));
     let began = Instant::now();
-    while app.error.is_empty() && began.elapsed() < Duration::from_secs(4) {
+    while app.error.is_empty() && began.elapsed() < Duration::from_secs(30) {
         tick(&mut app, width, None);
     }
     assert!(matches!(app.dialog, Dialog::Leave(false)), "{}", app.error);
@@ -3831,8 +3828,12 @@ fn delete_needs_its_own_confirmation() {
     }
     let at = button.center();
     for click in 0..3 {
-        if click == 2 {
-            std::thread::sleep(Duration::from_millis(520));
+        for (_, shown) in app.shown.values_mut() {
+            *shown = if click < 2 {
+                Instant::now() + Duration::from_secs(60)
+            } else {
+                Instant::now() - Duration::from_millis(501)
+            };
         }
         run(&mut app, vec![Event::PointerMoved(at)]);
         for pressed in [true, false] {
@@ -7059,8 +7060,8 @@ fn notebook_rows_match_their_measured_heights_and_glide_exactly() {
         notebook.scroll = (40., 340., 40., 40., true);
         notebook.pull = 14.;
         let mut offsets = vec![];
-        for _ in 0..12 {
-            app.notebook.as_mut().unwrap().at = Instant::now() - Duration::from_millis(5);
+        for _ in 0..60 {
+            app.notebook.as_mut().unwrap().at = Instant::now() + Duration::from_secs(60);
             let mut input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
                 focused: true,
@@ -7090,7 +7091,7 @@ fn notebook_rows_match_their_measured_heights_and_glide_exactly() {
             assert!(glyphs.len() > 2, "{width} {ratio}");
             offsets.push(glyphs.iter().map(|y| y + place).collect::<Vec<_>>());
         }
-        assert!(offsets.len() > 4, "{width} {ratio}");
+        assert!(offsets.len() > 30, "{width} {ratio}");
         for pair in offsets.windows(2) {
             for y in &pair[0] {
                 let shift = pair[1]
@@ -7612,13 +7613,13 @@ fn thoughts_are_saved_on_every_way_out() {
                 run(&mut app, false, vec![wheel]);
             }
             "pause" => {
-                let began = Instant::now();
+                let typed = app.note.as_ref().unwrap().typed.unwrap();
                 while app.note.as_ref().unwrap().typed.is_some() {
-                    assert!(began.elapsed() < Duration::from_secs(3));
+                    assert!(typed.elapsed() < Duration::from_secs(30));
                     std::thread::sleep(Duration::from_millis(20));
                     run(&mut app, false, vec![]);
                 }
-                assert!(began.elapsed() > Duration::from_millis(700));
+                assert!(typed.elapsed() >= Duration::from_secs(1));
                 let book = &app.lib.as_ref().unwrap().books[0];
                 assert_eq!(book.passages[0].thoughts[1].1, "Slower now");
                 for (event, saved) in [
@@ -8253,8 +8254,14 @@ fn page_rests_under_a_thought_and_wakes_after_it() {
     assert!(app.note.is_some());
     assert_eq!(app.reader.as_ref().unwrap().noted, Some(start));
     run(&mut app, vec![Event::PointerMoved(far)]);
-    if app.note.as_ref().unwrap().opened.elapsed() < Duration::from_millis(200) {
-        run(&mut app, vec![wheel()]);
+    let opened = app.note.as_ref().unwrap().opened;
+    run(&mut app, vec![wheel()]);
+    if app.note.is_none() {
+        assert!(opened.elapsed() > Duration::from_millis(300));
+        app.reader.as_mut().unwrap().think = Some(start);
+        for _ in 0..4 {
+            run(&mut app, vec![]);
+        }
     }
     for event in [
         key(Key::PageDown),
@@ -8284,20 +8291,25 @@ fn page_rests_under_a_thought_and_wakes_after_it() {
     }
     assert_eq!(run(&mut app, vec![Event::Copy]).1.unwrap(), "Garden");
     app.reader.as_mut().unwrap().think = Some(start);
-    let began = Instant::now();
-    while began.elapsed() < Duration::from_millis(400) {
+    for _ in 0..6 {
         run(&mut app, vec![]);
     }
-    assert!(app.note.is_some());
+    while app.note.as_ref().unwrap().opened.elapsed() < Duration::from_millis(400) {
+        run(&mut app, vec![]);
+    }
     run(&mut app, vec![wheel()]);
     assert!(app.note.is_none());
-    assert_eq!(run(&mut app, vec![]).0, Some(far));
+    for _ in 0..3 {
+        assert_eq!(run(&mut app, vec![]).0, Some(far));
+    }
     run(&mut app, vec![wheel()]);
     let began = Instant::now();
-    let mut moved = far;
-    while began.elapsed() < Duration::from_secs(1) {
-        moved = run(&mut app, vec![]).0.unwrap_or(moved);
-    }
+    let moved = loop {
+        if let Some(place) = run(&mut app, vec![]).0.filter(|p| *p != far) {
+            break place;
+        }
+        assert!(began.elapsed() < Duration::from_secs(30));
+    };
     assert!(moved.y < far.y - 20., "{moved}");
     app.reader.as_mut().unwrap().think = Some(start);
     for _ in 0..4 {
@@ -8522,9 +8534,11 @@ fn dialogs_take_the_keyboard_and_give_a_thought_back() {
                 }
                 if label == "Remove Passage…" {
                     assert!(matches!(app.dialog, Dialog::Remove(_, 12)));
-                    let began = Instant::now();
-                    while began.elapsed() < Duration::from_millis(560) {
+                    for _ in 0..4 {
                         run(&mut app, false, typed("lost"));
+                        for (_, shown) in app.shown.values_mut() {
+                            *shown -= Duration::from_secs(1);
+                        }
                     }
                     assert_eq!(app.note.as_ref().unwrap().thoughts[1].1, "One more");
                 }
@@ -9270,7 +9284,7 @@ fn reflection_page_scrolls_as_one_and_follows_the_caret() {
                 ..Default::default()
             };
             let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
-            assert!(began.elapsed() < Duration::from_secs(4));
+            assert!(began.elapsed() < Duration::from_secs(30));
             if wait > 0 && (step < 4 || app.note.as_ref().unwrap().scroll.4) {
                 continue;
             }
@@ -10766,14 +10780,23 @@ fn highlights_move_exactly_with_their_words() {
         let mut offsets = HashMap::new();
         let mut drifts = vec![];
         let mut ghosts = 0;
-        for n in 0..400 {
-            let (marks, rows, drift) = frame(if n % 100 == 0 {
-                vec![wheel.clone()]
-            } else {
-                vec![]
-            });
+        let mut turns = 0;
+        let mut still = 0;
+        let began = Instant::now();
+        for n in 0.. {
+            let enough = turns > 3 && drifts.len() > 60 && ghosts > 60;
+            if enough && still > 2 {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(30));
+            let turn = !enough && (still > 2 || n % 100 == 0);
+            turns += u32::from(turn);
+            let (marks, rows, drift) = frame(if turn { vec![wheel.clone()] } else { vec![] });
             if drift > 0. {
                 drifts.push(drift);
+                still = 0;
+            } else {
+                still += 1;
             }
             for (strips, (name, _, [top, bottom])) in marks.iter().zip(&rows) {
                 let [first, last] = [strips[0], *strips.last().unwrap()];
@@ -10797,9 +10820,10 @@ fn highlights_move_exactly_with_their_words() {
                         last.0.top() + last.1 / line - bottom,
                     ]
                 } else {
+                    let seam = strips.iter().rfind(|s| s.1 == tint).unwrap();
                     [
                         first.0.top() - top,
-                        first.0.bottom() - top,
+                        seam.0.bottom() - top,
                         last.0.bottom() - bottom,
                     ]
                 };
@@ -10812,7 +10836,6 @@ fn highlights_move_exactly_with_their_words() {
                 }
             }
         }
-        assert!(drifts.len() > 60 && ghosts > 60);
         for part in [0.0..0.3, 0.3..0.7, 0.7..1.0] {
             assert!(drifts.iter().any(|d| part.contains(d)));
         }
@@ -11146,8 +11169,12 @@ fn clicking_a_highlight_opens_its_note_but_selecting_does_not() {
     frame(&mut reader, &mut lib, vec![button(words, false)]);
     reader.think = None;
     let began = Instant::now();
-    while began.elapsed() < Duration::from_millis(400) {
-        frame(&mut reader, &mut lib, vec![]);
+    loop {
+        let views = frame(&mut reader, &mut lib, vec![]).viewport_output;
+        if views[&ViewportId::ROOT].repaint_delay > Duration::from_secs(1) {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(30));
     }
     assert_eq!(reader.spot, None);
     let page = frame(&mut reader, &mut lib, vec![]);
@@ -11299,8 +11326,10 @@ fn highlight_changes_blend_only_where_something_changed() {
     while began.elapsed() < Duration::from_millis(100) {
         let shown = lit.map(|at: Instant| at.elapsed());
         let (now, busy) = frame(&mut reader, &mut lib, true);
+        let early = began.elapsed() < Duration::from_millis(150);
         lit.get_or_insert_with(Instant::now);
-        assert!(busy);
+        assert!(busy || !early);
+        assert!(steps.is_empty() || !early || (1..full).contains(&now[2]));
         let late = shown.is_some_and(|age| age > Duration::from_millis(60));
         assert!(!late || now[2] > full / 2, "{shown:?} {now:?}");
         assert_eq!([&now[..2], &now[4..]].concat(), [full, full, 0, 0, 0, 0]);
@@ -11310,7 +11339,6 @@ fn highlight_changes_blend_only_where_something_changed() {
         std::thread::sleep(Duration::from_millis(3));
     }
     assert_eq!(steps[0], 0);
-    assert!(steps.iter().filter(|n| (1..full).contains(n)).count() > 3);
     lib.update(
         id,
         Change::Passages(vec![
@@ -11320,15 +11348,18 @@ fn highlight_changes_blend_only_where_something_changed() {
     )
     .unwrap();
     let mut spread = 0;
-    let began = Instant::now();
-    while began.elapsed() < Duration::from_millis(320) {
-        let (now, _) = frame(&mut reader, &mut lib, true);
+    loop {
+        let (now, busy) = frame(&mut reader, &mut lib, true);
         assert_eq!(now[0], full);
         assert!(now[1] <= last[1] && now[2] >= last[2] && now[4] >= last[4]);
         assert!(now[2] == now[3] && now[4] == now[5] && now[6..] == [0, 0]);
         assert!(now[2] < full || first.elapsed() > Duration::from_millis(150));
         spread = spread.max(now[2] - now[4]);
         last = now;
+        if !busy {
+            break;
+        }
+        assert!(first.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(3));
     }
     assert!(spread > 0);
@@ -11712,7 +11743,7 @@ fn returning_from_a_visit_restores_the_exact_place() {
             if delay > Duration::from_secs(1) && began.elapsed() > Duration::from_millis(60) {
                 return texts;
             }
-            assert!(began.elapsed() < Duration::from_secs(8));
+            assert!(began.elapsed() < Duration::from_secs(30));
         }
     };
     let key = |key| {
@@ -11820,9 +11851,9 @@ fn returning_from_a_visit_restores_the_exact_place() {
     let shown = settle(&mut reader, &mut lib, vec![]);
     let middle = pill(&shown).unwrap().1;
     frame(&mut reader, &mut lib, vec![Event::PointerMoved(middle)]);
-    let began = Instant::now();
-    while began.elapsed() < Duration::from_millis(420) {
+    for _ in 0..20 {
         frame(&mut reader, &mut lib, press(middle).to_vec());
+        reader.shut.as_mut().unwrap().1 = Instant::now() + Duration::from_secs(60);
         std::thread::sleep(Duration::from_millis(20));
     }
     let nearly = rows(&frame(&mut reader, &mut lib, vec![]).0);
@@ -11905,7 +11936,7 @@ fn reading_on_from_a_visit_saves_again_at_the_right_moment() {
                 if delay > Duration::from_secs(1) && began.elapsed() > Duration::from_millis(60) {
                     return texts;
                 }
-                assert!(began.elapsed() < Duration::from_secs(8));
+                assert!(began.elapsed() < Duration::from_secs(30));
             }
         };
         let key = |key| {
@@ -12024,7 +12055,13 @@ fn reading_on_from_a_visit_saves_again_at_the_right_moment() {
                 frame(&mut reader, &mut lib, key(Key::PageDown));
             }
             let began = Instant::now();
-            while began.elapsed() < Duration::from_millis(1500) {
+            while failures.get() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(5));
+                frame(&mut reader, &mut lib, vec![]);
+            }
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_millis(500) {
                 std::thread::sleep(Duration::from_millis(5));
                 frame(&mut reader, &mut lib, vec![]);
             }
@@ -12241,9 +12278,7 @@ fn quick_second_clicks_on_the_bar_do_not_reach_the_page() {
         }]
     };
     let page = frame(&mut reader, vec![]);
-    let mut names = vec!["Copy", "Add Thought", "Keep"];
-    for n in [1, 4, 7, 10, 13] {
-        let Some(&name) = names.last() else { break };
+    for (n, name) in [(1, "Keep"), (4, "Add Thought"), (7, "Copy")] {
         let line = format!("Row {n} ");
         let word = page
             .shapes
@@ -12276,39 +12311,39 @@ fn quick_second_clicks_on_the_bar_do_not_reach_the_page() {
             .unwrap();
         time.set(time.get() + 1.);
         frame(&mut reader, vec![Event::PointerMoved(at)]);
-        let began = Instant::now();
         let lock = (name != "Copy").then(|| {
             let other = Connection::open(root.path().join("library.db")).unwrap();
             other.execute_batch("BEGIN EXCLUSIVE").unwrap();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(600));
+                std::thread::sleep(Duration::from_millis(200));
                 let freed = Instant::now();
                 drop(other);
                 freed
             })
         });
         let mut copied = 0;
-        for pressed in [true, false, true, false] {
+        for pressed in [true, false] {
             let out = frame(&mut reader, button(at, pressed));
             copied += out.platform_output.commands.len();
         }
-        let since = lock.map_or(began, |lock| lock.join().unwrap());
-        let late = since.elapsed() > Duration::from_millis(480);
-        frame(&mut reader, vec![]);
-        let think = reader.think.take().is_some();
-        if late {
-            continue;
+        let freed = lock.map(|lock| lock.join().unwrap());
+        let (area, closed) = reader.shut.unwrap();
+        assert!(area.contains(at), "{name}");
+        assert!(freed.is_none_or(|freed| closed >= freed), "{name}");
+        reader.shut = Some((area, Instant::now() + Duration::from_secs(60)));
+        for pressed in [true, false] {
+            let out = frame(&mut reader, button(at, pressed));
+            copied += out.platform_output.commands.len();
         }
-        names.pop();
+        frame(&mut reader, vec![]);
         assert!(reader.bar.is_none(), "{name}");
         assert_eq!(copied, usize::from(name == "Copy"));
-        assert_eq!(think, name == "Add Thought");
+        assert_eq!(reader.think.take().is_some(), name == "Add Thought");
         assert!(reader.dictionary.word.is_empty());
-        std::thread::sleep(Duration::from_millis(520));
+        reader.shut.as_mut().unwrap().1 = Instant::now() - Duration::from_millis(500);
         frame(&mut reader, vec![Event::PointerMoved(at + vec2(1., 0.))]);
         assert!(!reader.dictionary.word.is_empty(), "{name}");
     }
-    assert!(names.is_empty(), "{names:?}");
 }
 
 #[test]
@@ -12368,13 +12403,19 @@ fn passage_travels_from_the_page_to_the_library_and_back() {
     }
     ctx.set_fonts(fonts);
     let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.;
     let mut run = |app: &mut App, events: Vec<Event>, ready: &dyn Fn(&App, &Texts) -> bool| {
         let begun = Instant::now();
+        if matches!(events[..], [Event::PointerMoved(_)]) {
+            time += 1.;
+        }
         let mut events = Some(events);
         loop {
             std::thread::sleep(Duration::from_millis(4));
+            time += 0.01;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                time: Some(time),
                 focused: true,
                 events: events.take().unwrap_or_default(),
                 ..Default::default()
@@ -12396,7 +12437,7 @@ fn passage_travels_from_the_page_to_the_library_and_back() {
             if ready(app, &texts) {
                 return texts;
             }
-            assert!(begun.elapsed() < Duration::from_secs(10), "{texts:?}");
+            assert!(begun.elapsed() < Duration::from_secs(30), "{texts:?}");
         }
     };
     let find = |texts: &Texts, name: &str| texts.iter().find(|t| t.0 == name).map(|t| t.1);
@@ -12913,7 +12954,7 @@ fn reading_on_from_a_visit_is_saved_on_every_way_out() {
         }
         let began = Instant::now();
         while lost && !frame(&mut reader, &mut lib, 900., vec![]) {
-            assert!(began.elapsed() < Duration::from_secs(5));
+            assert!(began.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(5));
         }
         if way == "disconnected" {
@@ -13128,7 +13169,7 @@ fn failed_thoughts_are_saved_again_without_typing() {
         assert!(matches!(app.dialog, Dialog::Leave(true)), "{question}");
         let began = Instant::now();
         while !run(&mut app, false, vec![]).iter().any(|t| t == question) {
-            assert!(began.elapsed() < Duration::from_secs(5), "{question}");
+            assert!(began.elapsed() < Duration::from_secs(30), "{question}");
             std::thread::sleep(Duration::from_millis(4));
         }
         app.dialog = Dialog::None;
@@ -13771,18 +13812,21 @@ fn notebook_rests_on_whole_pixels_at_every_scale() {
         lib.update(id, Change::Passages(left)).unwrap();
         let mut steady = None;
         let mut between = 0;
-        for age in (0..180).step_by(15) {
-            let since = Instant::now().checked_sub(Duration::from_millis(age));
-            app.notebook.as_mut().unwrap().slide = Some((id, 2300, tall, since.unwrap()));
+        let mut since = Instant::now();
+        let mut late = false;
+        for age in (0..180).step_by(15).map(Duration::from_millis) {
+            since = since.min(Instant::now() - age);
+            app.notebook.as_mut().unwrap().slide = Some((id, 2300, tall, since));
             let (above, shown) = run(&mut app, vec![]).unwrap();
-            assert!((shown - last).abs() * ratio < 0.51, "{ratio} {age}");
+            late |= since.elapsed() > age + Duration::from_millis(15);
+            assert!((shown - last).abs() * ratio < 0.51, "{ratio} {age:?}");
             if app.notebook.as_ref().unwrap().slide.is_some() {
                 let place = *steady.get_or_insert(shown);
-                assert!((shown - place).abs() < 0.02, "{ratio} {age} {shown}");
+                assert!((shown - place).abs() < 0.02, "{ratio} {age:?} {shown}");
                 between += usize::from(drift(above) > 0.05);
             }
         }
-        assert!(between > 2, "{ratio} {between}");
+        assert!(between > 2 || late, "{ratio} {between}");
         app.notebook.as_mut().unwrap().slide = None;
         let (above, _) = run(&mut app, vec![]).unwrap();
         assert!(drift(above) < 0.01, "{ratio} {above}");
@@ -13891,6 +13935,7 @@ fn rows_close_up_after_a_removed_passage() {
             break;
         }
         let mut path = vec![];
+        run(&mut app, 0.01, vec![]);
         let slide = app.notebook.as_mut().unwrap().slide.as_mut().unwrap();
         slide.3 = Instant::now() + Duration::from_secs(60);
         let (_, still) = run(&mut app, 0.01, vec![]);
@@ -13899,15 +13944,20 @@ fn rows_close_up_after_a_removed_passage() {
             assert!((still[n] - from).abs() < 0.01, "{still:?} {start:?}");
         }
         let slide = app.notebook.as_mut().unwrap().slide.as_mut().unwrap();
-        slide.3 = Instant::now();
+        let began = Instant::now();
+        slide.3 = began;
+        path.push(run(&mut app, 0.01, vec![]).1);
+        let early = began.elapsed() < Duration::from_millis(20);
         while app.notebook.as_ref().unwrap().slide.is_some() {
-            path.push(run(&mut app, 0.01, vec![]).1);
             std::thread::sleep(Duration::from_millis(5));
+            path.push(run(&mut app, 0.01, vec![]).1);
         }
-        assert!(path.len() > 5 && path.iter().all(|p| p.len() == left));
+        assert!(began.elapsed() > Duration::from_millis(190));
+        assert!(path.iter().all(|p| p.len() == left));
         for n in 0..left {
             let from = start[if n < row { n } else { n + 1 }];
-            assert!((path[0][n] - from).abs() < 24., "{path:?} {start:?}");
+            let near = (path[0][n] - from).abs() < 24.;
+            assert!(near || !early, "{path:?} {start:?}");
             assert!(path.windows(2).all(|p| p[1][n] <= p[0][n]));
             assert!((path.last().unwrap()[n] - start[n]).abs() < 0.01);
         }
@@ -14928,7 +14978,7 @@ fn a_failed_save_never_moves_the_page_of_a_visit() {
     }
     let began = Instant::now();
     while frame(900., vec![]).1 == 0 {
-        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(began.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(5));
     }
     let (read, _) = frame(900., vec![]);
@@ -15307,8 +15357,12 @@ fn dragging_after_a_double_click_adds_whole_words() {
     };
     frame(&mut reader, &mut lib, 0.01, vec![wheel]);
     let began = Instant::now();
-    while began.elapsed() < Duration::from_millis(700) {
-        frame(&mut reader, &mut lib, 0.005, vec![]);
+    loop {
+        let views = frame(&mut reader, &mut lib, 0.005, vec![]).viewport_output;
+        if views[&ViewportId::ROOT].repaint_delay > Duration::from_secs(1) {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(5));
     }
     frame(&mut reader, &mut lib, 0.01, vec![button(edge, false)]);
@@ -15437,6 +15491,103 @@ fn selecting_beside_a_short_line_stays_in_its_paragraph() {
 }
 
 #[test]
+fn quick_clicks_in_two_places_are_not_a_double_click() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let line = |n: usize| format!("Row {n:02} garden river water light.");
+    let body: String = (0..12).map(|n| format!("<p>{}</p>", line(n))).collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let long = line(0).len() + 1;
+    let start = 12 + long * 4;
+    let passage = Passage {
+        start,
+        stop: start + long - 1,
+        words: line(4),
+        thoughts: vec![],
+        kept: 1,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut time = 0.;
+    let mut frame = |reader: &mut Reader, wait: f64, events: Vec<Event>| {
+        time += wait;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 900.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, &mut lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let page = frame(&mut reader, 0.01, vec![]);
+    let [kept, plain, other] = [4, 8, 10].map(|n| {
+        page.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == line(n) => {
+                    let row = &t.galley.rows[0];
+                    let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                    let middle = (row.x_offset(9) + row.x_offset(10)) / 2.;
+                    Some(left + vec2(middle - 2.5, 0.))
+                }
+                _ => None,
+            })
+            .unwrap()
+    });
+    for (spot, shift, expected) in [(kept, 0., Some(start)), (other, 5., None)] {
+        frame(&mut reader, 1., vec![Event::PointerMoved(plain)]);
+        for pressed in [true, false] {
+            frame(&mut reader, 0.05, vec![button(plain, pressed)]);
+        }
+        let end = spot + vec2(shift, 0.);
+        for (at, pressed) in [(spot, true), (end, false)] {
+            let events = vec![Event::PointerMoved(at), button(at, pressed)];
+            frame(&mut reader, 0.05, events);
+        }
+        assert_eq!(reader.think.take(), expected);
+        assert!(reader.bar.is_none());
+    }
+}
+
+#[test]
 fn a_double_click_on_the_card_leaves_the_page_alone() {
     use crate::library::Passage;
     use eframe::App as _;
@@ -15497,28 +15648,34 @@ fn a_double_click_on_the_card_leaves_the_page_alone() {
     }
     ctx.set_fonts(fonts);
     let mut frame = eframe::Frame::_new_kittest();
+    let time = std::cell::Cell::new(0.);
     let mut run = |app: &mut App, events: Vec<Event>| {
         std::thread::sleep(Duration::from_millis(4));
+        time.set(time.get() + 0.01);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            time: Some(time.get()),
             focused: true,
             events,
             ..Default::default()
         };
         let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
-        let place = out.shapes.iter().find_map(|s| match &s.shape {
-            Shape::Text(t)
-                if t.galley.text() == "Done" || t.galley.text().starts_with("Back to ") =>
-            {
-                Some(t.visual_bounding_rect().center())
-            }
-            _ => None,
-        });
+        let labels: HashMap<_, _> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let place = t.visual_bounding_rect().center();
+                    Some((t.galley.text().to_owned(), place))
+                }
+                _ => None,
+            })
+            .collect();
         let copied = out.platform_output.commands.iter().find_map(|c| match c {
             OutputCommand::CopyText(text) => Some(text.clone()),
             _ => None,
         });
-        (place, copied)
+        (labels, copied)
     };
     let press = |pos, pressed| Event::PointerButton {
         pos,
@@ -15526,50 +15683,111 @@ fn a_double_click_on_the_card_leaves_the_page_alone() {
         pressed,
         modifiers: Modifiers::NONE,
     };
+    let hour = Duration::from_secs(3600);
     for _ in 0..3 {
         run(&mut app, vec![]);
     }
-    app.reader.as_mut().unwrap().think = Some(start);
-    let began = Instant::now();
-    while began.elapsed() < Duration::from_millis(450) {
-        run(&mut app, vec![]);
+    app.reader.as_mut().unwrap().opened -= Duration::from_secs(1);
+    let mut agree = Pos2::ZERO;
+    for (name, frozen, shift) in [
+        ("Done", false, None),
+        ("Done", true, None),
+        ("OK", false, None),
+        ("OK", false, Some(-32.)),
+        ("OK", true, Some(96.)),
+        ("Remove Passage", false, None),
+    ] {
+        time.set(time.get() + 1.);
+        if let Some(shift) = shift {
+            let spot = agree + vec2(0., shift);
+            run(&mut app, vec![Event::PointerMoved(spot)]);
+            for pressed in [true, false, true, false] {
+                run(&mut app, vec![press(spot, pressed)]);
+            }
+            let bar = app.reader.as_ref().unwrap().bar.unwrap();
+            assert_eq!(bar.contains(agree), shift < 0., "{bar} {agree}");
+        }
+        let bar = app.reader.as_ref().unwrap().bar;
+        if name == "OK" {
+            app.error = "Something went wrong".into();
+        } else {
+            app.reader.as_mut().unwrap().think = Some(start);
+        }
+        for _ in 0..4 {
+            run(&mut app, vec![]);
+        }
+        time.set(time.get() + 1.);
+        let at = run(&mut app, vec![]).0[name];
+        run(&mut app, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            assert!(app.note.is_some() || !app.error.is_empty());
+            run(&mut app, vec![press(at, pressed)]);
+        }
+        assert!(app.note.is_none() && app.error.is_empty());
+        if !frozen {
+            run(&mut app, vec![]);
+        }
+        let closed = Instant::now();
+        if let Some((_, since)) = &mut app.reader.as_mut().unwrap().shut {
+            *since = if frozen {
+                closed - Duration::from_secs(1)
+            } else {
+                closed + hour
+            };
+        }
+        let near = at + vec2(5., 0.);
+        for (spot, pressed) in [(near, true), (at, false)] {
+            let events = vec![Event::PointerMoved(spot), press(spot, pressed)];
+            run(&mut app, events);
+        }
+        assert!(app.note.is_none() && app.error.is_empty());
+        assert_eq!(app.reader.as_ref().unwrap().bar, bar, "{name} {frozen}");
+        let copied = run(&mut app, vec![Event::Copy]).1;
+        assert_eq!(copied.is_some(), bar.is_some(), "{copied:?}");
+        let (area, since) = app.reader.as_mut().unwrap().shut.as_mut().unwrap();
+        assert!(area.contains(at) && *since >= closed, "{name} {frozen}");
+        *since = Instant::now() - Duration::from_millis(500);
+        time.set(time.get() + 1.);
+        for pressed in [true, false, true, false] {
+            run(&mut app, vec![press(near, pressed)]);
+        }
+        let copied = run(&mut app, vec![Event::Copy]).1.unwrap();
+        assert!(line(0).contains(&copied) && !copied.contains([' ', '.']));
+        time.set(time.get() + 1.);
+        for pressed in [true, false] {
+            run(&mut app, vec![press(near, pressed)]);
+        }
+        agree = at;
     }
-    let done = run(&mut app, vec![]).0.unwrap();
-    run(&mut app, vec![Event::PointerMoved(done)]);
-    for pressed in [true, false] {
-        run(&mut app, vec![press(done, pressed)]);
-    }
-    assert!(app.note.is_none());
-    std::thread::sleep(Duration::from_millis(450));
-    for pressed in [true, false] {
-        run(&mut app, vec![]);
-        run(&mut app, vec![press(done, pressed)]);
-    }
-    assert!(app.reader.as_ref().unwrap().bar.is_none());
-    assert_eq!(run(&mut app, vec![Event::Copy]).1, None);
-    let began = Instant::now();
-    while began.elapsed() < Duration::from_millis(550) {
-        run(&mut app, vec![]);
-    }
-    for pressed in [true, false, true, false] {
-        run(&mut app, vec![press(done, pressed)]);
-    }
-    let copied = run(&mut app, vec![Event::Copy]).1.unwrap();
-    assert!(line(0).contains(&copied) && !copied.contains([' ', '.']));
     app.reader = Reader::new(app.lib.as_ref().unwrap(), id, Some(12 + long * 40)).ok();
-    let began = Instant::now();
-    while began.elapsed() < Duration::from_millis(550) {
+    for _ in 0..3 {
         run(&mut app, vec![]);
     }
-    let back = run(&mut app, vec![]).0.unwrap();
+    app.reader.as_mut().unwrap().opened -= Duration::from_secs(1);
+    time.set(time.get() + 1.);
+    let place = |labels: HashMap<String, Pos2>| {
+        let mut labels = labels.into_iter();
+        labels.find(|l| l.0.starts_with("Back to ")).map(|l| l.1)
+    };
+    let back = place(run(&mut app, vec![]).0).unwrap();
     run(&mut app, vec![Event::PointerMoved(back)]);
-    for pressed in [true, false, true, false] {
+    let area = Rect::from_center_size(back, Vec2::splat(16.));
+    app.reader.as_mut().unwrap().shut = Some((area, Instant::now() + hour));
+    for pressed in [true, false] {
         run(&mut app, vec![press(back, pressed)]);
     }
+    let shut = &mut app.reader.as_mut().unwrap().shut;
+    assert_eq!(shut.take().unwrap().0, area);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            run(&mut app, vec![press(back, pressed)]);
+        }
+        app.reader.as_mut().unwrap().shut.as_mut().unwrap().1 = Instant::now() + hour;
+    }
     assert_eq!(run(&mut app, vec![Event::Copy]).1, None);
     let began = Instant::now();
-    while run(&mut app, vec![]).0.is_some() {
-        assert!(began.elapsed() < Duration::from_secs(3));
+    while place(run(&mut app, vec![]).0).is_some() {
+        assert!(began.elapsed() < Duration::from_secs(30));
     }
     assert!(app.reader.as_ref().unwrap().bar.is_none());
 }

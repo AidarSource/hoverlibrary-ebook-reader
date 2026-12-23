@@ -530,7 +530,7 @@ pub struct Reader {
     pill: Rect,
     offer: bool,
     point: f32,
-    shut: Option<(Rect, Instant)>,
+    pub shut: Option<(Rect, Instant)>,
     marks: Vec<(usize, Rect)>,
     tapped: Option<usize>,
     ranges: Option<Vec<[usize; 2]>>,
@@ -1137,27 +1137,29 @@ impl Reader {
             })
         });
         let hover = ctx.input(|i| i.pointer.hover_pos());
-        let (press, release, down, double, single) = ctx.input(|i| {
-            let double = i.pointer.button_double_clicked(PointerButton::Primary);
+        let (press, release, down, click) = ctx.input(|i| {
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_released(),
                 i.pointer.primary_down(),
-                double,
-                i.pointer.primary_clicked()
-                    && !double
-                    && !i.pointer.button_triple_clicked(PointerButton::Primary),
+                i.pointer.primary_clicked(),
             )
         });
+        if let Some(p) = pointer
+            && let Some(above) = ctx.layer_id_at(p)
+            && above != ui.layer_id()
+            && above.id != Id::new("keep")
+        {
+            self.shut = Some((Rect::from_center_size(p, Vec2::splat(16.)), now));
+        }
+        let shielded = pointer.is_some_and(|p| {
+            self.shut.is_some_and(|(r, at)| {
+                r.contains(p) && now.duration_since(at) < Duration::from_millis(500)
+            })
+        });
         let on_bar = pointer.is_some_and(|p| self.bar.is_some_and(|r| r.contains(p)));
-        let blocked = covered
-            || on_bar
-            || pointer.is_some_and(|p| {
-                self.pill.contains(p)
-                    || self.shut.is_some_and(|(r, at)| {
-                        r.contains(p) && now.duration_since(at) < Duration::from_millis(500)
-                    })
-            });
+        let on_pill = pointer.is_some_and(|p| self.pill.contains(p));
+        let blocked = covered || shielded || on_bar || on_pill;
         let mut twice = false;
         let (time, moves) = ctx.input(|i| (i.time, i.events.clone()));
         for event in &moves {
@@ -1382,7 +1384,7 @@ impl Reader {
                     self.selection = [from, to];
                 }
             }
-            if press && !on_bar {
+            if press && !on_bar && !shielded {
                 self.offer = false;
             }
             if !down && std::mem::take(&mut self.selecting) {
@@ -1390,8 +1392,7 @@ impl Reader {
                 picked.sort();
                 let [lo, hi] = picked.map(|n| n.min(page.chars.len()));
                 let point = pointer.unwrap_or(screen.center());
-                if (single || lo == hi)
-                    && !double
+                if (click || lo == hi)
                     && self.whole.is_none()
                     && let Some(start) = self.tapped.take()
                     && self
@@ -1401,7 +1402,7 @@ impl Reader {
                 {
                     self.selection = [lo; 2];
                     self.think = Some(start);
-                } else if (!single || self.whole.is_some())
+                } else if (!click || self.whole.is_some())
                     && page.chars[lo..hi].iter().any(|c| !hollow(*c))
                 {
                     self.offer = true;
@@ -2104,7 +2105,7 @@ impl Reader {
                 if away {
                     self.pill = place;
                 }
-                if ready && response.clicked() && self.goal != self.home {
+                if ready && !shielded && response.clicked() && self.goal != self.home {
                     self.goal = self.home;
                     self.offset = self.offset.clamp(
                         (self.goal - height * 2.).into(),
@@ -2377,7 +2378,7 @@ impl Reader {
                                     Color32::from_rgb(128, 96, 68),
                                 );
                             }
-                            if r.clicked() {
+                            if r.clicked() && !shielded {
                                 match name {
                                     "Copy" => copy = true,
                                     _ => keep = Some(name == "Add Thought"),
