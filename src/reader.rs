@@ -1,6 +1,6 @@
 use crate::{
     import::{ATTR, TOKENS},
-    library::{Change, Library},
+    library::{Change, Library, Passage, TODAY},
 };
 use anyhow::{Result, ensure};
 use eframe::egui::{text::LayoutJob, *};
@@ -102,6 +102,7 @@ struct Line {
     bottom: f32,
     anchor: usize,
     block: usize,
+    start: usize,
 }
 #[derive(Default)]
 pub struct Page {
@@ -281,6 +282,7 @@ impl Page {
                         bottom: y + image_size.y,
                         anchor: utf,
                         block: n,
+                        start,
                     });
                     page.chars.push('\u{fffc}');
                     utf += 1;
@@ -293,6 +295,7 @@ impl Page {
                     }
                     let mut glyph = 0;
                     for r in &galley.rows {
+                        let from = start + glyph;
                         for (name, at, sz) in &inline {
                             if (glyph..glyph + r.glyphs.len()).contains(at) {
                                 let left = shift + r.x_offset(*at - glyph);
@@ -312,6 +315,7 @@ impl Page {
                             bottom: y + r.pos.y + r.size.y,
                             anchor: utf,
                             block: n,
+                            start: from,
                         });
                         for c in chars
                             .by_ref()
@@ -500,6 +504,8 @@ pub struct Reader {
     thumb: Rect,
     selecting: bool,
     selection: [usize; 2],
+    struck: Option<(f64, Pos2)>,
+    whole: Option<[usize; 3]>,
     copied: Option<Instant>,
     zoom_delta: f32,
     pub ink: [u8; 3],
@@ -511,18 +517,44 @@ pub struct Reader {
     pub opened: Instant,
     pub greeting: bool,
     pub drift: Option<(LayerId, usize, usize, f32)>,
+    pub bar: Option<Rect>,
+    pub think: Option<usize>,
+    pub fault: Option<String>,
+    pub noted: Option<usize>,
+    pub spot: Option<Rect>,
+    visit: Option<usize>,
+    landing: f32,
+    origin: Option<(usize, f32, f64)>,
+    home: f32,
+    joined: bool,
+    pill: Rect,
+    offer: bool,
+    point: f32,
+    shut: Option<(Rect, Instant)>,
+    marks: Vec<(usize, Rect)>,
+    tapped: Option<usize>,
+    ranges: Option<Vec<[usize; 2]>>,
+    glow: Vec<([usize; 2], f32)>,
+    glowed: Option<Instant>,
     #[cfg(feature = "isolated")]
     pub probe: Option<f32>,
 }
 impl Reader {
-    pub fn open(lib: &mut Library, id: i64) -> Result<Self> {
-        let (title, src, anchor, shift) = lib.db.query_row(
-            "SELECT title,content,anchor,shift FROM books WHERE id=?",
+    pub fn new(lib: &Library, id: i64, visit: Option<usize>) -> Result<Self> {
+        let (title, src, anchor, shift, progress) = lib.db.query_row(
+            "SELECT title,content,anchor,shift,progress FROM books WHERE id=?",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, Option<f64>>(4)?,
+                ))
+            },
         )?;
         let greeting = lib.books.iter().any(|b| b.id == id && b.progress.is_none());
-        lib.update(id, Change::Open)?;
         Ok(Self {
             id,
             title,
@@ -559,6 +591,8 @@ impl Reader {
             thumb: Rect::NOTHING,
             selecting: false,
             selection: [0; 2],
+            struck: None,
+            whole: None,
             copied: None,
             zoom_delta: 0.,
             ink: THEMES[0].2,
@@ -570,14 +604,44 @@ impl Reader {
             opened: Instant::now(),
             greeting,
             drift: None,
+            bar: None,
+            think: None,
+            fault: None,
+            noted: None,
+            spot: None,
+            visit,
+            landing: 0.,
+            origin: visit.and(progress).map(|p| (anchor, shift, p)),
+            home: 0.,
+            joined: visit.is_none(),
+            pill: Rect::NOTHING,
+            offer: false,
+            point: 0.,
+            shut: None,
+            marks: vec![],
+            tapped: None,
+            ranges: None,
+            glow: vec![],
+            glowed: None,
             #[cfg(feature = "isolated")]
             probe: None,
         })
+    }
+    pub fn open(lib: &mut Library, id: i64) -> Result<Self> {
+        let reader = Self::new(lib, id, None)?;
+        lib.update(id, Change::Open)?;
+        Ok(reader)
     }
     pub fn save(&mut self, lib: &mut Library) -> Result<()> {
         if self.dirty.is_none() {
             return Ok(());
         }
+        let tall = self.page.size.y;
+        let ahead = self.landing - self.home;
+        let near = (-tall * 3.0..=tall).contains(&ahead);
+        let passed = near && self.goal > self.home + ahead.max(0.) + tall / 2.;
+        let back = (self.goal - self.home).abs() < 1.;
+        let far = (self.goal - self.landing).abs() > tall * 3.;
         let lines = &self.page.lines;
         let k = lines
             .partition_point(|l| l.top < self.goal - 0.5)
@@ -590,10 +654,19 @@ impl Reader {
         } else {
             1.
         };
-        lib.update(
-            self.id,
-            Change::Position(self.anchor, self.shift, progress.into()),
-        )?;
+        if !self.joined && (self.origin.is_none() || passed || back || far) {
+            lib.update(self.id, Change::Open)?;
+            self.joined = true;
+        }
+        if self.joined {
+            lib.update(
+                self.id,
+                Change::Position(self.anchor, self.shift, progress.into()),
+            )?;
+        }
+        if passed || back {
+            self.origin = None;
+        }
         self.dirty = None;
         self.retry = None;
         Ok(())
@@ -699,17 +772,45 @@ impl Reader {
             self.dictionary.word.clear();
             self.dictionary.pending = None;
             self.dictionary.result = None;
+            self.offer = false;
             self.page = Page::new(&ctx, &self.src, size, *a, [left, right])?;
+            let lines = &self.page.lines;
+            if let Some(start) = self.visit {
+                let line = lines
+                    .iter()
+                    .filter(|l| l.start <= start)
+                    .max_by_key(|l| l.start)
+                    .unwrap_or(&lines[0]);
+                let goal = line.top - size.y * 0.3;
+                let k = lines.partition_point(|l| l.bottom <= goal);
+                let snap = lines[k.min(lines.len() - 1)].top - 5.;
+                self.landing = if goal < lines[0].top - 5. {
+                    0.
+                } else if goal - snap < line.bottom - line.top {
+                    snap
+                } else {
+                    goal
+                }
+                .clamp(0., self.page.limit);
+                if self.page_is_new {
+                    let k = lines
+                        .partition_point(|l| l.top < self.landing - 0.5)
+                        .min(lines.len() - 1);
+                    self.anchor = lines[k].anchor;
+                    self.shift = self.landing - lines[k].top;
+                }
+            }
+            let place = |anchor: usize, shift: f32| {
+                let line = lines
+                    .iter()
+                    .filter(|l| l.anchor <= anchor)
+                    .max_by_key(|l| l.anchor)
+                    .unwrap_or(&lines[0]);
+                (line.top + shift.min(line.bottom - line.top)).clamp(0., self.page.limit)
+            };
+            self.goal = place(self.anchor, self.shift);
+            self.home = self.origin.map_or(0., |o| place(o.0, o.1));
             self.page_is_new = false;
-            let line = self
-                .page
-                .lines
-                .iter()
-                .filter(|l| l.anchor <= self.anchor)
-                .max_by_key(|l| l.anchor)
-                .unwrap_or(&self.page.lines[0]);
-            self.goal =
-                (line.top + self.shift.min(line.bottom - line.top)).clamp(0., self.page.limit);
             self.offset = self.goal.into();
             self.lead = self.offset;
             self.trail = self.offset;
@@ -749,8 +850,25 @@ impl Reader {
         };
         #[cfg(unix)]
         let wheel_lines = 3u32;
+        let mut keep = None;
+        let mut leap = false;
         for event in &events {
             match event {
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } if self.offer => {
+                    self.offer = false;
+                    self.selection = [0; 2];
+                }
+                Event::Key {
+                    key: key @ (Key::H | Key::N),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if !modifiers.any() && !self.panel => keep = Some(*key == Key::N),
                 Event::MouseWheel {
                     unit,
                     delta,
@@ -933,6 +1051,7 @@ impl Reader {
                     }
                     let goal = goal.clamp(0., limit);
                     if matches!(key, Key::Home | Key::End) {
+                        leap = true;
                         self.offset = self
                             .offset
                             .clamp((goal - height * 2.).into(), (goal + height * 2.).into());
@@ -969,7 +1088,11 @@ impl Reader {
                     pressed: true,
                     modifiers,
                     ..
-                } if modifiers.ctrl || modifiers.command => self.selection = [0, page.chars.len()],
+                } if modifiers.ctrl || modifiers.command => {
+                    self.selection = [0, page.chars.len()];
+                    self.point = screen.center().x;
+                    self.offer = false;
+                }
                 Event::Copy
                 | Event::Key {
                     key: Key::C,
@@ -997,6 +1120,7 @@ impl Reader {
                         if animate {
                             self.copied = Some(now);
                         }
+                        self.offer = false;
                     }
                 }
                 _ => {}
@@ -1013,14 +1137,78 @@ impl Reader {
             })
         });
         let hover = ctx.input(|i| i.pointer.hover_pos());
-        let (press, release, down, double) = ctx.input(|i| {
+        let (press, release, down, double, single) = ctx.input(|i| {
+            let double = i.pointer.button_double_clicked(PointerButton::Primary);
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_released(),
                 i.pointer.primary_down(),
-                i.pointer.button_double_clicked(PointerButton::Primary),
+                double,
+                i.pointer.primary_clicked()
+                    && !double
+                    && !i.pointer.button_triple_clicked(PointerButton::Primary),
             )
         });
+        let on_bar = pointer.is_some_and(|p| self.bar.is_some_and(|r| r.contains(p)));
+        let blocked = covered
+            || on_bar
+            || pointer.is_some_and(|p| {
+                self.pill.contains(p)
+                    || self.shut.is_some_and(|(r, at)| {
+                        r.contains(p) && now.duration_since(at) < Duration::from_millis(500)
+                    })
+            });
+        let mut twice = false;
+        let (time, moves) = ctx.input(|i| (i.time, i.events.clone()));
+        for event in &moves {
+            match event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    twice = self
+                        .struck
+                        .is_some_and(|(at, q)| time - at < 0.5 && q.distance(*pos) < 8.);
+                    self.struck = (!blocked).then_some((time, *pos));
+                }
+                Event::PointerMoved(pos)
+                    if self.struck.is_some_and(|(_, q)| q.distance(*pos) >= 8.) =>
+                {
+                    self.struck = None;
+                }
+                _ => {}
+            }
+        }
+        let hollow = |c: char| c.is_whitespace() || matches!(c, '\u{fffc}' | '\u{2060}');
+        static CLASSES: std::sync::LazyLock<[regex::Regex; 2]> = std::sync::LazyLock::new(|| {
+            [
+                r"[\p{Alphabetic}\p{N}\p{M}]",
+                concat!(
+                    r"[\p{Thai}\p{Lao}\p{Myanmar}\p{Khmer}\p{Han}\p{Hiragana}\p{Katakana}",
+                    r"\u{30a0}-\u{30ff}\u{3300}-\u{33ff}\u{f900}-\u{faff}",
+                    r"\u{fe30}-\u{fe4f}\u{ff65}-\u{ff9f}]"
+                ),
+            ]
+            .map(|class| regex::Regex::new(class).unwrap())
+        });
+        let [letters, solid] = &*CLASSES;
+        let belongs = |class: &regex::Regex, at: usize| {
+            let found = page.chars.get(at);
+            found.is_some_and(|c| class.is_match(c.encode_utf8(&mut [0; 4])))
+        };
+        let within = |at: usize| match page.chars.get(at) {
+            Some('\u{2060}') => true,
+            Some('\'' | '’' | '-' | '\u{200c}' | '\u{200d}') => {
+                at > 0 && belongs(letters, at - 1) && belongs(letters, at + 1)
+            }
+            _ => belongs(letters, at),
+        };
+        let footnote = |at: usize| {
+            page.raised.binary_search(&at).is_ok()
+                && page.chars.get(at).is_some_and(|c| c.is_numeric())
+        };
         let column = Rect::from_min_max(
             pos2(
                 screen.left()
@@ -1058,11 +1246,19 @@ impl Reader {
         );
         let mut hot = false;
         let mut near = false;
+        self.offer &= !self.panel;
         if active && !self.panel {
+            if press {
+                self.tapped = None;
+            }
             if let Some(p) = pointer
-                && (press || double)
-                && !covered
+                && press
+                && !blocked
             {
+                if !self.offer && self.offset == f64::from(self.goal) {
+                    let mark = self.marks.iter().find(|m| m.1.contains(p));
+                    self.tapped = mark.map(|m| m.0);
+                }
                 self.goal = self.offset as f32;
                 self.offset = self.goal.into();
                 self.lead = self.offset;
@@ -1090,6 +1286,7 @@ impl Reader {
                     self.pace = true;
                 } else {
                     self.selecting = true;
+                    self.whole = twice.then_some([0; 3]);
                 }
             }
             if !down && !press {
@@ -1119,7 +1316,7 @@ impl Reader {
             }
             if let Some(p) = pointer
                 && self.selecting
-                && (down || press || double)
+                && (down || press || release)
             {
                 let point = p - screen.min.to_vec2() + vec2(0., self.offset as f32);
                 let b = page
@@ -1127,7 +1324,14 @@ impl Reader {
                     .iter()
                     .min_by(|a, b| {
                         let distance = |b: &Block| {
-                            Rect::from_min_size(b.pos, b.extent.max(b.size))
+                            let size = b.extent.max(b.size);
+                            let spare = (b.job.wrap.max_width - size.x).max(0.);
+                            let before = match b.job.halign {
+                                Align::Min => 0.,
+                                Align::Center => spare / 2.,
+                                Align::Max => spare,
+                            };
+                            Rect::from_min_size(b.pos - vec2(before, 0.), size + vec2(spare, 0.))
                                 .distance_sq_to_pos(point)
                         };
                         distance(a).total_cmp(&distance(b))
@@ -1135,33 +1339,82 @@ impl Reader {
                     .unwrap();
                 let galley = ui.painter().layout_job((*b.job).clone());
                 let local = point - b.pos - vec2(b.shift, 0.);
-                let cursor = (b.start + galley.cursor_from_pos(local).index).min(page.chars.len());
+                let caret = galley.cursor_from_pos(local);
+                let cursor = (b.start + caret.index).min(page.chars.len());
                 if press {
                     self.selection[0] = cursor;
                 }
                 self.selection[1] = cursor;
-                if double {
-                    self.selection = [cursor; 2];
-                    let letter = |c: char| c.is_alphanumeric() || c == '\u{2060}';
-                    while self.selection[0] > 0 && letter(page.chars[self.selection[0] - 1]) {
-                        self.selection[0] -= 1;
+                if let Some(first) = &mut self.whole {
+                    let spot = galley.layout_from_cursor(caret);
+                    let past = galley.rows.get(spot.row).is_some_and(|r| {
+                        spot.column >= r.glyphs.len() || local.x - r.pos.x < r.x_offset(spot.column)
+                    });
+                    let aim = cursor - usize::from(spot.column > 0 && past);
+                    let mut core = aim;
+                    if (press || aim == first[2]) && !within(aim) {
+                        if aim > 0 && within(aim - 1) {
+                            core = aim - 1;
+                        } else if page.chars.get(aim) != Some(&'\n') && within(aim + 1) {
+                            core = aim + 1;
+                        }
                     }
-                    while self.selection[1] < page.chars.len()
-                        && letter(page.chars[self.selection[1]])
-                    {
-                        self.selection[1] += 1;
+                    let mut found = [core, (core + 1).min(page.chars.len())];
+                    let same = |at: usize| within(at) && footnote(at) == footnote(core);
+                    if within(core) {
+                        while found[0] > 0 && same(found[0] - 1) {
+                            found[0] -= 1;
+                        }
+                        while same(found[1]) {
+                            found[1] += 1;
+                        }
                     }
+                    if press {
+                        *first = [found[0], found[1], aim];
+                    }
+                    let [mut from, mut to] = [first[0].min(found[0]), first[1].max(found[1])];
+                    while from < to && hollow(page.chars[from]) {
+                        from += 1;
+                    }
+                    while from < to && hollow(page.chars[to - 1]) {
+                        to -= 1;
+                    }
+                    self.selection = [from, to];
                 }
             }
-            if !down {
-                self.selecting = false;
+            if press && !on_bar {
+                self.offer = false;
+            }
+            if !down && std::mem::take(&mut self.selecting) {
+                let mut picked = self.selection;
+                picked.sort();
+                let [lo, hi] = picked.map(|n| n.min(page.chars.len()));
+                let point = pointer.unwrap_or(screen.center());
+                if (single || lo == hi)
+                    && !double
+                    && self.whole.is_none()
+                    && let Some(start) = self.tapped.take()
+                    && self
+                        .marks
+                        .iter()
+                        .any(|m| m.0 == start && m.1.contains(point))
+                {
+                    self.selection = [lo; 2];
+                    self.think = Some(start);
+                } else if (!single || self.whole.is_some())
+                    && page.chars[lo..hi].iter().any(|c| !hollow(*c))
+                {
+                    self.offer = true;
+                    self.point = point.x;
+                }
             }
             if let Some(p) = hover
-                && !covered
+                && !blocked
             {
                 hot = self.seeking || self.grip.is_none() && p.y >= seek_top;
                 near = self.grip.is_some() || !hot && limit > 0. && p.x >= screen.right() - 16.;
-                ctx.set_cursor_icon(if hot {
+                let marked = !near && !down && self.marks.iter().any(|m| m.1.contains(p));
+                ctx.set_cursor_icon(if hot || marked {
                     CursorIcon::PointingHand
                 } else if !near && column.contains(p) && p.y < rect.bottom() {
                     CursorIcon::Text
@@ -1236,7 +1489,24 @@ impl Reader {
         if before != self.goal || moved != self.offset {
             self.dirty = Some(now);
         }
+        if before != self.goal {
+            self.offer = false;
+        }
+        if (leap || self.seeking || self.grip.is_some()) && self.visit.is_some() {
+            let k = page
+                .lines
+                .partition_point(|l| l.top < self.goal - 0.5)
+                .min(page.lines.len() - 1);
+            self.visit = Some(page.lines[k].start);
+            self.landing = self.goal;
+        }
         let ink = Color32::from_rgb(a.ink[0], a.ink[1], a.ink[2]);
+        let gold = [217, 151, 59];
+        let earth = [138, 90, 59];
+        let washes = [0.38, 0.3, 0.22, 0.14];
+        let [first, second, third, fourth] = washes.map(|k| {
+            [0, 1, 2].map(|i| (a.paper[i] as f32 * (1. - k) + gold[i] as f32 * k).round() as u8)
+        });
         let light = [
             a.paper,
             a.ink,
@@ -1244,6 +1514,12 @@ impl Reader {
             [255, 248, 236],
             [255, 254, 251],
             [4, 4, 4],
+            gold,
+            earth,
+            first,
+            second,
+            third,
+            fourth,
         ]
         .map(|rgb| {
             let [r, g, b] = rgb.map(|v| {
@@ -1266,6 +1542,60 @@ impl Reader {
                 .map_or([4, 4, 4], |(c, _)| c)
         };
         let [red, green, blue] = self.ink;
+        let contrast = |x: f32, y: f32| x.max(y) / x.min(y);
+        let own = contrast(light[0], light[1]);
+        let floor = if own >= 4.5 { 4.5 } else { own * 0.9 };
+        let wash = washes
+            .into_iter()
+            .zip(&light[8..])
+            .find(|(_, level)| contrast(**level, light[1]) >= floor)
+            .map_or(0.14, |(k, _)| k);
+        let rule = if contrast(light[0], light[7]) >= contrast(light[0], light[6]) {
+            earth
+        } else {
+            gold
+        };
+        let passages = lib
+            .books
+            .iter()
+            .find(|b| b.id == self.id)
+            .map_or(&[][..], |b| &b.passages);
+        let ranges: Vec<[usize; 2]> = passages.iter().map(|p| [p.start, p.stop]).collect();
+        let t = self.glowed.map_or(1., |at| {
+            (now.duration_since(at).as_secs_f32() / 0.22).min(1.)
+        });
+        let mut ease = 1. - (1. - t).powi(3);
+        if let Some(old) = self.ranges.replace(ranges.clone())
+            && old != ranges
+        {
+            let mut cuts: Vec<usize> = old
+                .iter()
+                .copied()
+                .chain(self.glow.iter().map(|g| g.0))
+                .flatten()
+                .collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            self.glow = cuts
+                .windows(2)
+                .filter_map(|cut| {
+                    let within = |r: &[usize; 2]| r[0] <= cut[0] && cut[0] < r[1];
+                    let past = self.glow.iter().find(|g| within(&g.0)).map_or(0., |g| g.1);
+                    let next = f32::from(u8::from(old.iter().any(within)));
+                    let strength = past + (next - past) * ease;
+                    (strength > 0.).then_some(([cut[0], cut[1]], strength))
+                })
+                .collect();
+            self.glowed = Some(now);
+            ease = 0.;
+        }
+        if !animate || ease >= 1. {
+            self.glow.clear();
+            self.glowed = None;
+            ease = 1.;
+        } else {
+            ctx.request_repaint();
+        }
         let mut selected = self.selection;
         selected.sort();
         let [lo, hi] = selected.map(|n| n.min(page.chars.len()));
@@ -1304,7 +1634,6 @@ impl Reader {
         let visible = (visible * ratio).round() / ratio;
         let painter = ui.painter();
         let layer = ui.layer_id();
-        let first = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
         let mut passes = vec![];
         for (strip, strength) in [
             (
@@ -1320,11 +1649,20 @@ impl Reader {
                 passes.push((strip, strength));
             }
         }
+        let slots: Vec<_> = passes
+            .iter()
+            .map(|(strip, _)| painter.with_clip_rect(*strip).add(Shape::Noop))
+            .collect();
+        let first = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+        let mut chosen = Rect::NOTHING;
+        let mut marks = vec![];
+        self.spot = None;
         let dict = &mut self.dictionary;
         let mut target = None;
         if !dict.enabled
             || !active
-            || covered
+            || blocked
+            || self.offer
             || self.panel
             || near
             || down
@@ -1354,9 +1692,10 @@ impl Reader {
         let mut word = String::new();
         let mut word_start = 0;
         let mut shown = vec![];
-        for (strip, weight) in passes {
+        for (layered, (strip, weight)) in passes.into_iter().enumerate() {
             let mut p = painter.with_clip_rect(strip);
             p.set_opacity(weight);
+            let mut washed = vec![];
             let origin = rect.min.to_vec2() - vec2(0., top);
             for c in &page.cells {
                 if c.translate(origin).intersects(strip) {
@@ -1460,22 +1799,119 @@ impl Reader {
                             }
                         }
                     }
-                    if lo < end && hi > index && lo != hi {
+                    let span = |start: usize, stop: usize| {
                         let x = pos.x + row.pos.x;
-                        p.rect_filled(
-                            Rect::from_min_max(
-                                pos2(x + row.x_offset(lo.saturating_sub(index)), y),
-                                pos2(x + row.x_offset(hi.min(end) - index), y + row.size.y),
-                            ),
-                            0,
-                            shade,
+                        Rect::from_min_max(
+                            pos2(x + row.x_offset(start.saturating_sub(index)), y),
+                            pos2(x + row.x_offset(stop.min(end) - index), y + row.size.y),
+                        )
+                    };
+                    let base = (pos.y * ratio).round();
+                    let tall = row.size.y * ratio;
+                    for passage in passages.iter().filter(|m| m.start < end && m.stop > index) {
+                        let area = span(passage.start, passage.stop).intersect(strip);
+                        if layered == 0 && area.is_positive() {
+                            marks.push((passage.start, area));
+                            if self.noted == Some(passage.start) {
+                                self.spot = Some(self.spot.map_or(area, |s| s.union(area)));
+                            }
+                        }
+                        let dot = pos2(
+                            column.left() - 14.,
+                            (base + row.pos.y * ratio + tall / 2.) / ratio,
                         );
+                        if passage.start >= index
+                            && !passage.thoughts.is_empty()
+                            && !self.pill.expand(4.).contains(dot)
+                        {
+                            p.circle_filled(dot, 3., Color32::from_rgb(rule[0], rule[1], rule[2]));
+                            if layered == 0 {
+                                marks.push((
+                                    passage.start,
+                                    Rect::from_center_size(dot, vec2(20., 28.)),
+                                ));
+                            }
+                        }
+                    }
+                    let mut cuts: Vec<usize> = ranges
+                        .iter()
+                        .copied()
+                        .chain(self.glow.iter().map(|g| g.0))
+                        .filter(|r| r[0] < end && r[1] > index)
+                        .flat_map(|r| [r[0].max(index), r[1].min(end)])
+                        .collect();
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                    for cut in cuts.windows(2) {
+                        let within = |r: &[usize; 2]| r[0] <= cut[0] && cut[0] < r[1];
+                        let past = self.glow.iter().find(|g| within(&g.0)).map_or(0., |g| g.1);
+                        let next = f32::from(u8::from(ranges.iter().any(within)));
+                        let strength = past + (next - past) * ease;
+                        let mut stop = cut[1];
+                        while cut[1] == end
+                            && stop > cut[0]
+                            && page.chars.get(stop - 1).is_some_and(|c| c.is_whitespace())
+                        {
+                            stop -= 1;
+                        }
+                        let x = (pos.x * ratio).round() + row.pos.x * ratio;
+                        let [left, right] =
+                            [cut[0], stop].map(|at| (x + row.x_offset(at - index) * ratio).round());
+                        if strength > 0. && right > left {
+                            washed.push((
+                                left,
+                                right,
+                                base + (row.pos.y * ratio + tall * 0.09).round(),
+                                base + (row.pos.y * ratio + tall * 0.91).round(),
+                                strength,
+                            ));
+                        }
+                    }
+                    if lo < end && hi > index && lo != hi {
+                        let area = span(lo, hi);
+                        p.rect_filled(area, 0, shade);
+                        if layered == 0 && area.intersects(strip) {
+                            chosen = chosen.union(area.intersect(strip));
+                        }
                     }
                     index = end + usize::from(row.ends_with_newline);
                 }
                 p.galley(pos, galley, ink);
             }
+            let mut mesh = Mesh::default();
+            for (left, right, high, low, strength) in washed {
+                let edge = low - (1.25 * ratio).round().max(1.);
+                for (top, bottom, tint, line) in [
+                    (high - 1., high, drift, 0.),
+                    (high, edge - 1., 1., 0.),
+                    (edge - 1., edge, 1. - drift, drift),
+                    (edge, low - 1., 0., 1.),
+                    (low - 1., low, 0., 1. - drift),
+                ] {
+                    let [tint, line] = [tint * wash * strength, line * 0.75 * strength];
+                    if bottom > top && tint + line > 0. {
+                        let [r, g, b] = [0, 1, 2]
+                            .map(|i| (gold[i] as f32 * tint + rule[i] as f32 * line).round() as u8);
+                        mesh.add_colored_rect(
+                            Rect::from_min_max(
+                                pos2(left / ratio, top / ratio),
+                                pos2(right / ratio, bottom / ratio),
+                            ),
+                            Color32::from_rgba_premultiplied(
+                                r,
+                                g,
+                                b,
+                                (255. * (tint + line)).round() as u8,
+                            ),
+                        );
+                    }
+                }
+            }
+            if !mesh.is_empty() {
+                p.set(slots[layered], Shape::mesh(mesh));
+            }
         }
+        self.marks = marks;
         if let Some(pt) = target
             && (dict.word.is_empty() || word.is_empty() || dict.word_start != word_start)
         {
@@ -1592,13 +2028,106 @@ impl Reader {
             1.
         };
         let left = page.blocks.iter().map(|b| b.pos.x).fold(f32::MAX, f32::min);
-        painter.text(
+        let label = painter.text(
             pos2(screen.left() + left.min(42.), screen.bottom() - 16.),
             Align2::LEFT_BOTTOM,
             format!("{:.0}%", (progress * 100.).round()),
             FontId::new(18., FontFamily::Name("Regular".into())),
             Color32::from_rgba_unmultiplied(red, green, blue, 153),
         );
+        self.pill = Rect::NOTHING;
+        let ahead = self.landing - self.home;
+        let verge = if (-size.y * 3.0..=size.y).contains(&ahead) {
+            self.home + ahead.max(0.) + size.y / 2.
+        } else {
+            f32::INFINITY
+        };
+        if let Some((_, _, saved)) = self.origin {
+            let view = self.offset as f32;
+            let away = (view - self.home).abs() > size.y / 2. && view <= verge;
+            let id = Id::new(("return", self.id));
+            let presence = ctx.animate_bool_with_time_and_easing(
+                id,
+                away,
+                if animate { 0.18 } else { 0. },
+                emath::easing::cubic_out,
+            );
+            if presence > 0. {
+                let room = column.left() - screen.left() - 10.;
+                let [large, medium, small] = [17., 14., 13.].map(|points| {
+                    painter.layout_no_wrap(
+                        format!("Back to {:.0}%", (saved * 100.).round()),
+                        FontId::new(points, FontFamily::Name("SemiBold".into())),
+                        Color32::PLACEHOLDER,
+                    )
+                });
+                let words = if footer > 50. || large.size().x + 10. <= room {
+                    large
+                } else if medium.size().x + 10. <= room {
+                    medium
+                } else {
+                    small
+                };
+                let tall = (words.size().y + 11.).round();
+                let place = if footer < 50. {
+                    let pad = ((room - words.size().x) / 2.).clamp(2., 10.);
+                    let wide = words.size().x + pad * 2.;
+                    let x = (label.left() - pad).min(column.left() - 6. - wide);
+                    Rect::from_min_size(pos2(x, label.top() - 4. - tall), vec2(wide, tall))
+                } else {
+                    Rect::from_min_size(
+                        pos2(label.right() + 14., label.center().y - tall / 2.),
+                        vec2(words.size().x + 20., tall),
+                    )
+                };
+                let response = ui
+                    .interact(place, id, Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let ready = active && away && !covered;
+                let glow = ctx.animate_bool_with_time_and_easing(
+                    id.with("glow"),
+                    ready && response.hovered(),
+                    if animate { 0.12 } else { 0. },
+                    emath::easing::cubic_out,
+                );
+                let push = ctx.animate_bool_with_time_and_easing(
+                    id.with("press"),
+                    ready && response.is_pointer_button_down_on(),
+                    if animate { 0.06 } else { 0. },
+                    emath::easing::cubic_out,
+                );
+                let [fill, tone] = [22. + 18. * glow + 16. * push, 230. + 25. * glow].map(|n| {
+                    Color32::from_rgba_unmultiplied(red, green, blue, (n * presence).round() as u8)
+                });
+                painter.rect_filled(place, 10, fill);
+                painter.galley(place.center() - words.size() / 2., words, tone);
+                if away {
+                    self.pill = place;
+                }
+                if ready && response.clicked() && self.goal != self.home {
+                    self.goal = self.home;
+                    self.offset = self.offset.clamp(
+                        (self.goal - height * 2.).into(),
+                        (self.goal + height * 2.).into(),
+                    );
+                    self.lead = self.offset;
+                    self.trail = self.offset;
+                    self.pull = 11.;
+                    self.most = if (self.goal - self.offset as f32).abs() < height * 1.5 {
+                        38.4 * 60.
+                    } else {
+                        f32::INFINITY
+                    };
+                    self.instant = now;
+                    self.pace = true;
+                    self.march = 0;
+                    self.adrift = false;
+                    self.dirty = Some(now);
+                    self.shut = Some((place, now));
+                    ctx.request_repaint();
+                }
+            }
+        }
         let foot = f32::from(u8::from(hot));
         let side = f32::from(u8::from(near));
         if self.meter != foot || self.rail != side {
@@ -1669,6 +2198,265 @@ impl Reader {
                     },
                 ),
             );
+        }
+        self.bar = None;
+        if self.offer || keep.is_some() {
+            let [mut from, mut to] = [lo, hi];
+            while from < to && hollow(page.chars[from]) {
+                from += 1;
+            }
+            while from < to && hollow(page.chars[to - 1]) {
+                to -= 1;
+            }
+            let joined = |at: usize| {
+                at > 0
+                    && within(at - 1)
+                    && within(at)
+                    && !belongs(solid, at - 1)
+                    && !belongs(solid, at)
+                    && footnote(at - 1) == footnote(at)
+            };
+            let mut edges = [from, to];
+            while from < to && joined(edges[0]) {
+                edges[0] -= 1;
+                if page.chars[edges[0]] != '\u{2060}' {
+                    from = edges[0];
+                }
+            }
+            while from < to && joined(edges[1]) {
+                edges[1] += 1;
+                if page.chars[edges[1] - 1] != '\u{2060}' {
+                    to = edges[1];
+                }
+            }
+            let (touched, mut list): (Vec<Passage>, Vec<Passage>) = passages
+                .iter()
+                .cloned()
+                .partition(|p| p.start < to && p.stop > from);
+            let start = touched.iter().map(|p| p.start).fold(from, usize::min);
+            let stop = touched
+                .iter()
+                .map(|p| p.stop.min(page.chars.len()))
+                .fold(to, usize::max);
+            let long = stop - start > 5000;
+            if from == to {
+                self.offer = false;
+                keep = None;
+            } else if long && keep.take().is_some() {
+                self.offer = true;
+            }
+            let mut copy = false;
+            if self.offer && active && !self.panel && self.offset == f64::from(self.goal) {
+                let font = |weight: &str| FontId::new(14., FontFamily::Name(weight.into()));
+                let brown = Color32::from_rgb(128, 76, 45);
+                let line = Color32::from_rgb(232, 224, 206);
+                let notice = painter.layout_no_wrap(
+                    if long { "Too long to keep" } else { "" }.into(),
+                    font("Medium"),
+                    Color32::from_rgb(97, 84, 67),
+                );
+                let lead = if long { notice.size().x + 28. } else { 0. };
+                let mut wide = 4. + lead;
+                let mut parts = vec![];
+                for (name, hint) in [("Keep", "H"), ("Add Thought", "N"), ("Copy", "")] {
+                    if !long || name == "Copy" {
+                        let text = painter.layout_no_wrap(name.into(), font("SemiBold"), brown);
+                        let room = text.size().x + if hint.is_empty() { 24. } else { 48. };
+                        parts.push((name, hint, text, wide, room));
+                        wide += room;
+                    }
+                }
+                wide += 4.;
+                let [ceiling, ground] = [screen.top() + 56., rect.bottom() - 48.];
+                let below = (chosen.bottom() + 10.).max(ceiling);
+                let above = chosen.top() - 50.;
+                let y = if chosen.is_positive() && below <= ground {
+                    below
+                } else if chosen.is_positive() && above >= ceiling {
+                    above
+                } else {
+                    ground - 4.
+                };
+                let x = (self.point - wide / 2.)
+                    .min(screen.right() - 20. - wide)
+                    .max(screen.left() + 12.);
+                let [x, y] = [x, y].map(|n| (n * ratio).round() / ratio);
+                let bounds = Rect::from_min_size(pos2(x, y), vec2(wide, 40.));
+                self.bar = Some(bounds);
+                Area::new(Id::new("keep"))
+                    .order(Order::Foreground)
+                    .fixed_pos(bounds.min)
+                    .constrain(false)
+                    .fade_in(false)
+                    .show(&ctx, |ui| {
+                        ui.allocate_rect(bounds, Sense::click());
+                        let p = ui.painter();
+                        for (offset, blur, alpha) in [(10, 28, 38), (2, 5, 18)] {
+                            p.add(
+                                epaint::Shadow {
+                                    offset: [0, offset],
+                                    blur,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(60, 40, 10, alpha),
+                                }
+                                .as_shape(bounds, 12),
+                            );
+                        }
+                        p.rect(
+                            bounds,
+                            12,
+                            Color32::from_rgb(251, 247, 239),
+                            Stroke::new(1f32, line),
+                            StrokeKind::Inside,
+                        );
+                        let middle = bounds.center().y;
+                        p.galley(
+                            pos2(bounds.left() + 16., middle - notice.size().y / 2.),
+                            notice,
+                            brown,
+                        );
+                        for (name, hint, text, left, room) in parts {
+                            if left > 4. {
+                                p.vline(
+                                    bounds.left() + left,
+                                    middle - 10.0..=middle + 10.,
+                                    Stroke::new(1f32, line),
+                                );
+                            }
+                            let place = Rect::from_min_size(
+                                bounds.min + vec2(left + 2., 4.),
+                                vec2(room - 4., 32.),
+                            );
+                            let r = ui.interact(
+                                place.expand2(vec2(2., 4.)),
+                                Id::new(("keep", name, lo, hi)),
+                                Sense::click(),
+                            );
+                            let glow = ctx.animate_bool_with_time_and_easing(
+                                r.id.with("glow"),
+                                r.hovered(),
+                                if animate { 0.12 } else { 0. },
+                                emath::easing::cubic_out,
+                            );
+                            let push = ctx.animate_bool_with_time_and_easing(
+                                r.id.with("press"),
+                                r.is_pointer_button_down_on(),
+                                if animate { 0.06 } else { 0. },
+                                emath::easing::cubic_out,
+                            );
+                            if glow > 0. || push > 0. {
+                                p.rect_filled(
+                                    place,
+                                    9,
+                                    Color32::from_rgba_unmultiplied(
+                                        103,
+                                        65,
+                                        33,
+                                        (26. * glow + 30. * push).round() as u8,
+                                    ),
+                                );
+                            }
+                            let at = pos2(place.left() + 10., middle - text.size().y / 2.);
+                            let key = Rect::from_center_size(
+                                pos2(at.x + text.size().x + 15.5, middle),
+                                vec2(17., 17.),
+                            );
+                            p.galley(at, text, brown);
+                            if !hint.is_empty() {
+                                p.rect_stroke(
+                                    key,
+                                    4,
+                                    Stroke::new(1f32, Color32::from_rgb(219, 204, 178)),
+                                    StrokeKind::Inside,
+                                );
+                                p.text(
+                                    key.center(),
+                                    Align2::CENTER_CENTER,
+                                    hint,
+                                    FontId::new(11., FontFamily::Name("Medium".into())),
+                                    Color32::from_rgb(128, 96, 68),
+                                );
+                            }
+                            if r.clicked() {
+                                match name {
+                                    "Copy" => copy = true,
+                                    _ => keep = Some(name == "Add Thought"),
+                                }
+                                self.shut = Some((bounds, now));
+                                ctx.request_repaint();
+                            }
+                        }
+                    });
+            }
+            if copy {
+                ctx.copy_text(
+                    page.chars[lo..hi]
+                        .iter()
+                        .filter(|c| !matches!(**c, '\u{fffc}' | '\u{2060}'))
+                        .collect::<String>()
+                        .replace('\u{a0}', " "),
+                );
+                if animate {
+                    self.copied = Some(now);
+                }
+                self.offer = false;
+            }
+            if let Some(think) = keep {
+                let text: String = page.chars[start..stop]
+                    .iter()
+                    .filter(|c| !matches!(**c, '\u{fffc}' | '\u{2060}'))
+                    .collect::<String>()
+                    .replace('\u{a0}', " ");
+                let words = text
+                    .split('\n')
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut thoughts: Vec<_> = touched
+                    .iter()
+                    .flat_map(|p| p.thoughts.iter().cloned())
+                    .collect();
+                thoughts.sort_by_key(|t| t.0);
+                let whole = touched.iter().any(|p| [p.start, p.stop] == [start, stop]);
+                let today = lib.db.query_row(TODAY, [], |r| r.get::<_, i64>(0));
+                let result = today.map_err(Into::into).and_then(|today| {
+                    if whole {
+                        return Ok(());
+                    }
+                    list.push(Passage {
+                        start,
+                        stop,
+                        words,
+                        thoughts,
+                        kept: touched.iter().map(|p| p.kept).fold(today, i64::min),
+                        seen: touched.iter().map(|p| p.seen).fold(0, i64::max),
+                        resting: !touched.is_empty() && touched.iter().all(|p| p.resting),
+                    });
+                    list.sort_by_key(|p| p.start);
+                    lib.update(self.id, Change::Passages(list))
+                });
+                if let Some((_, at)) = self.shut.as_mut().filter(|s| s.1 == now) {
+                    *at = Instant::now();
+                }
+                match result {
+                    Ok(()) => {
+                        self.selection = [0; 2];
+                        self.selecting = false;
+                        self.offer = false;
+                        self.think = think.then_some(start);
+                    }
+                    Err(e) => {
+                        self.fault = Some(format!("{e:#}"));
+                        self.offer = true;
+                        self.bar = None;
+                    }
+                }
+                ctx.request_repaint();
+            }
+            if self.offer && active && !self.panel && self.fault.is_none() {
+                self.bar.get_or_insert(Rect::NOTHING);
+            }
         }
         if let Some(start) = self.dirty {
             let due = self

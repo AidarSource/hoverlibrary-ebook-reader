@@ -1,0 +1,36 @@
+# Changes
+
+## v1.0.6
+
+- **Notebook:** select a passage and press `H` to keep it, or `N` to add a thought. The new Notebook page lists every passage by book.
+- Kept passages return to the Library screen, one a day at most, so you can add what you think now.
+- Double-click a word, keep holding and drag to select more whole words.
+- Dragging past the end of a short line no longer jumps to the next paragraph.
+- About 1,000 more emoji and symbols now show on Windows.
+
+## v1.0.5
+
+- Setup installs HoverLibrary for everyone on the PC.
+- The update button shows live progress.
+- EPUB text and pictures keep their layout more reliably.
+- A damaged library rebuilds itself from the book folders.
+
+## v1.0.4
+
+- HoverLibrary now runs on macOS and Linux.
+
+## v1.0.3
+
+- The Library screen checks for new versions. **Update and restart** installs them in one click.
+
+## v1.0.2
+
+- Setup can open HoverLibrary when it finishes.
+
+## v1.0.1
+
+- Setup uses Program Files by default and skips the Start Menu page.
+
+## v1.0.0
+
+- First version: an EPUB and FB2 reader for Windows with a dictionary that opens when you hover over a word.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::import::Publication;
+use crate::{import::Publication, library::Passage};
 use rusqlite::Connection;
 use std::io::{Cursor, Write};
 use tempfile::tempdir;
@@ -1921,7 +1921,7 @@ fn trial_starts_imports_scrolls_and_restarts() {
     fs::create_dir(&library).unwrap();
     let mut captures = std::collections::HashSet::new();
     let phases = if cfg!(windows) {
-        &["setup", "reader", "shelf", "edit", "motion"][..]
+        &["setup", "reader", "shelf", "notes", "edit", "motion"][..]
     } else {
         &["setup", "reader", "shelf"]
     };
@@ -1963,10 +1963,28 @@ fn trial_starts_imports_scrolls_and_restarts() {
         if phase == "motion" {
             fs::rename(home.join("original.fb2"), home.join("trial.fb2")).unwrap();
             fs::remove_file(home.join("smoke")).unwrap();
-            fs::remove_file(home.join("probe")).unwrap();
             fs::write(home.join("frames"), "").unwrap();
         } else {
             fs::write(home.join("smoke"), "").unwrap();
+        }
+        if phase == "notes" {
+            fs::remove_file(home.join("probe")).unwrap();
+        }
+        if phase == "notes" || phase == "motion" {
+            let mut lib = Library::open(home, &library, None, true).unwrap();
+            let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+            let list = (0..if phase == "notes" { 1 } else { 100 })
+                .map(|n| Passage {
+                    start: 16 + 63 * n,
+                    stop: 73 + 63 * n,
+                    words: "quiet garden was full of flowers and trees in the morning".into(),
+                    thoughts: vec![(today - 40, "I walked past it.".into())],
+                    kept: today - 40,
+                    seen: 0,
+                    resting: false,
+                })
+                .collect();
+            lib.update(1, Change::Passages(list)).unwrap();
         }
         let _ = fs::remove_file(home.join("opened"));
         let mut app = Command::new(&exe).arg(home).spawn().unwrap();
@@ -2015,6 +2033,113 @@ fn trial_starts_imports_scrolls_and_restarts() {
                 wait("opened");
             }
             std::thread::sleep(Duration::from_millis(1200));
+            #[cfg(windows)]
+            if phase == "notes" {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+                let window = unsafe {
+                    SetProcessDPIAware();
+                    FindWindowW(ptr::null(), w!("HoverLibrary Rust Trial"))
+                };
+                let mut client = RECT::default();
+                assert!(!window.is_null() && unsafe { GetClientRect(window, &mut client) } != 0);
+                let scale = client.right as f32 / 1180.;
+                let data = || {
+                    Connection::open(library.join("library.db"))
+                        .unwrap()
+                        .query_row(
+                            "SELECT anchor||' '||progress||' '||opened,(SELECT count(*) FROM passages),(SELECT sum(json_array_length(thoughts)) FROM passages) FROM books WHERE id=1",
+                            [],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                        )
+                        .unwrap()
+                };
+                let place = data().0;
+                for (name, drag, keys) in [
+                    ("library", None, &[][..]),
+                    ("reflect", Some([1000., 200., 1004., 200.]), &b"NOW"[..]),
+                    ("notebook", Some([800., 61., 804., 61.]), &[]),
+                    ("visit", Some([500., 215., 504., 215.]), &[]),
+                    ("bar", Some([300., 274., 640., 326.]), &[]),
+                    ("kept", None, b"H"),
+                    ("card", Some([300., 380., 700., 380.]), b"NHI"),
+                    ("back", None, &[27, 27, 27]),
+                ] {
+                    if name == "notebook" {
+                        for (message, state) in [(WM_KEYDOWN, 1), (WM_KEYUP, 0xC0000001)] {
+                            unsafe { PostMessageW(window, message, 27, state | 1 << 16) };
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    if let Some([x0, y0, x1, y1]) = drag {
+                        let at =
+                            |x: f32, y: f32| (x * scale) as isize | ((y * scale) as isize) << 16;
+                        for (x, held, message, state) in [
+                            (x0 - 4., 0, WM_LBUTTONDOWN, 1),
+                            (x0 - 3., 1, WM_LBUTTONUP, 0),
+                        ] {
+                            if name == "bar" {
+                                unsafe {
+                                    PostMessageW(window, WM_MOUSEMOVE, held, at(x, y0));
+                                    PostMessageW(window, message, state, at(x, y0));
+                                }
+                                std::thread::sleep(Duration::from_millis(60));
+                            }
+                        }
+                        for steps in [
+                            &[(WM_MOUSEMOVE, 0, x0, y0), (WM_LBUTTONDOWN, 1, x0, y0)][..],
+                            &[(WM_MOUSEMOVE, 1, (x0 + x1) / 2., y0)],
+                            &[(WM_MOUSEMOVE, 1, x1, y1), (WM_LBUTTONUP, 0, x1, y1)],
+                        ] {
+                            for (message, held, x, y) in steps {
+                                unsafe { PostMessageW(window, *message, *held, at(*x, *y)) };
+                            }
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        std::thread::sleep(Duration::from_millis(900));
+                    }
+                    for key in keys {
+                        for (message, state) in [(WM_KEYDOWN, 1), (WM_KEYUP, 0xC0000001)] {
+                            unsafe {
+                                let code = MapVirtualKeyW((*key).into(), MAPVK_VK_TO_VSC) as isize;
+                                PostMessageW(window, message, (*key).into(), state | code << 16);
+                            }
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        std::thread::sleep(Duration::from_millis(240));
+                    }
+                    if !keys.is_empty() {
+                        std::thread::sleep(Duration::from_millis(1200));
+                    }
+                    fs::write(home.join("capture"), "").unwrap();
+                    wait("done");
+                    fs::remove_file(home.join("done")).unwrap();
+                    let bytes = fs::read(home.join("screen.png")).unwrap();
+                    fs::write(screens.join(format!("notes-{name}.png")), &bytes).unwrap();
+                    assert!(captures.insert(bytes) || name == "back", "{name} is stale");
+                    let (now, count, thoughts) = data();
+                    assert_eq!(now, place, "{name}");
+                    let expected = match name {
+                        "library" => (1, 1),
+                        "reflect" | "notebook" | "visit" | "bar" => (1, 2),
+                        "kept" => (2, 2),
+                        _ => (3, 3),
+                    };
+                    assert_eq!((count, thoughts), expected, "{name}");
+                }
+                let words: String = Connection::open(library.join("library.db"))
+                    .unwrap()
+                    .query_row(
+                        "SELECT words FROM passages ORDER BY start LIMIT 1 OFFSET 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    words,
+                    "garden was full of flowers and trees in the morning.\nThe quiet garden was full of flowers and trees"
+                );
+                println!("Passages after the keys: {:?}", data());
+            }
             #[cfg(windows)]
             if phase == "edit" {
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -4122,6 +4247,8 @@ fn rare_letters_have_glyphs_on_the_shelf() {
         ("C:/Windows/Fonts/malgun.ttf", "고요한 정원", "고요"),
         ("C:/Windows/Fonts/segoeui.ttf", "The ˈbʊk", "ˈʊ"),
         ("C:/Windows/Fonts/seguisym.ttf", "☞ Volume ①", "☞①"),
+        ("C:/Windows/Fonts/seguisym.ttf", "Rain 🙂", "🙂"),
+        ("C:/Windows/Fonts/seguiemj.ttf", "Rain 🥲", "🥲"),
     ];
     #[cfg(target_os = "macos")]
     let installed = [
@@ -4159,53 +4286,118 @@ fn rare_letters_have_glyphs_on_the_shelf() {
             println!("{font} is not installed");
             continue;
         }
-        let home = tempdir().unwrap();
-        let root = tempdir().unwrap();
-        let path = home.path().join("test.fb2");
-        fs::write(&path, STORY.replace("Quiet Garden", title)).unwrap();
-        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
-        lib.import(&path).unwrap();
-        let mut app = App::new(
-            home.path().into(),
-            Some(lib),
-            Appearance::default(),
-            Dialog::None,
-            String::new(),
-        );
-        let ctx = Context::default();
-        let mut fonts = FontDefinitions::default();
-        for (name, bytes) in [
-            (
-                "Regular",
-                include_bytes!("../fonts/OpenSans-Regular.ttf").as_slice(),
-            ),
-            (
-                "Inter",
-                include_bytes!(concat!(env!("OUT_DIR"), "/Inter-400.ttf")).as_slice(),
-            ),
-        ] {
-            let data = FontData::from_static(bytes).into();
-            fonts.font_data.insert(name.into(), data);
-            let mut family = fonts.families[&FontFamily::Proportional].clone();
-            family.insert(0, name.into());
-            fonts.families.insert(FontFamily::Name(name.into()), family);
-        }
-        for name in ["Display", "Strong", "SemiBold", "Medium", "Icons"] {
+        for place in ["title", "kept", "typed", "visited"] {
+            let home = tempdir().unwrap();
+            let root = tempdir().unwrap();
+            let path = home.path().join("test.fb2");
+            let [name, text, words] =
+                ["title", "visited", "kept"].map(|p| if p == place { title } else { "Garden" });
+            let story = STORY.replace("Quiet Garden", name).replace("First", text);
+            fs::write(&path, story).unwrap();
+            let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+            let id = lib.import(&path).unwrap();
+            let passage = Passage {
+                start: 12,
+                stop: 14,
+                words: words.into(),
+                thoughts: vec![],
+                kept: 20000,
+                seen: 0,
+                resting: false,
+            };
+            lib.update(id, Change::Passages(vec![passage])).unwrap();
+            let mut app = App::new(
+                home.path().into(),
+                Some(lib),
+                Appearance::default(),
+                Dialog::None,
+                String::new(),
+            );
+            app.launch = Entrance::DURATION;
+            app.notebook = Some(Notebook::new());
+            let ctx = Context::default();
+            let mut fonts = FontDefinitions::default();
+            for (name, bytes) in [
+                (
+                    "Regular",
+                    include_bytes!("../fonts/OpenSans-Regular.ttf").as_slice(),
+                ),
+                (
+                    "Inter",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-400.ttf")).as_slice(),
+                ),
+            ] {
+                let data = FontData::from_static(bytes).into();
+                fonts.font_data.insert(name.into(), data);
+                let mut family = fonts.families[&FontFamily::Proportional].clone();
+                family.insert(0, name.into());
+                fonts.families.insert(FontFamily::Name(name.into()), family);
+            }
+            for name in ["Display", "Strong", "SemiBold", "Medium", "Icons"] {
+                let family = fonts.families[&FontFamily::Name("Inter".into())].clone();
+                fonts.families.insert(FontFamily::Name(name.into()), family);
+            }
+            let family = fonts.families[&FontFamily::Name("Regular".into())].clone();
+            for name in ["Bold", "Italic", "BoldItalic"] {
+                fonts
+                    .families
+                    .insert(FontFamily::Name(name.into()), family.clone());
+            }
             let family = fonts.families[&FontFamily::Name("Inter".into())].clone();
-            fonts.families.insert(FontFamily::Name(name.into()), family);
+            fonts.families.insert(FontFamily::Proportional, family);
+            ctx.set_fonts(fonts);
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut run = |app: &mut App, events: Vec<Event>| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes
+            };
+            for _ in 0..2 {
+                run(&mut app, vec![]);
+            }
+            if place == "typed" {
+                app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+                for events in [vec![], vec![], vec![Event::Text(title.into())]] {
+                    run(&mut app, events);
+                }
+            }
+            if place == "visited" {
+                let at = run(&mut app, vec![])
+                    .iter()
+                    .rev()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == "Garden" => {
+                            Some(t.pos + t.galley.size() / 2.)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                run(&mut app, vec![Event::PointerMoved(at)]);
+                for pressed in [true, false] {
+                    let press = Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    run(&mut app, vec![press]);
+                }
+                assert!(app.reader.is_some());
+            }
+            run(&mut app, vec![]);
+            for name in ["Strong", "SemiBold", "Medium", "Regular"] {
+                let id = FontId::new(13., FontFamily::Name(name.into()));
+                assert!(
+                    ctx.fonts(|f| f.has_glyphs(&id, sample)),
+                    "{name} {title} {place}"
+                );
+            }
+            assert!(ctx.fonts(|f| f.has_glyphs(&FontId::proportional(13.), sample)));
         }
-        let family = fonts.families[&FontFamily::Name("Inter".into())].clone();
-        fonts.families.insert(FontFamily::Proportional, family);
-        ctx.set_fonts(fonts);
-        let mut frame = eframe::Frame::_new_kittest();
-        for _ in 0..3 {
-            let _ = ctx.run(RawInput::default(), |ctx| app.update(ctx, &mut frame));
-        }
-        for name in ["Strong", "SemiBold", "Medium", "Regular"] {
-            let id = FontId::new(13., FontFamily::Name(name.into()));
-            assert!(ctx.fonts(|f| f.has_glyphs(&id, sample)), "{name} {title}");
-        }
-        assert!(ctx.fonts(|f| f.has_glyphs(&FontId::proportional(13.), sample)));
     }
 }
 
@@ -4532,7 +4724,14 @@ fn wrapped_titles_align_every_line() {
     let mut reader = Reader::open(&mut lib, id).unwrap();
     let ctx = Context::default();
     let mut fonts = FontDefinitions::default();
-    for name in ["Regular", "Italic", "Bold", "BoldItalic"] {
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
         fonts.families.insert(
             FontFamily::Name(name.into()),
             fonts.families[&FontFamily::Proportional].clone(),
@@ -4920,6 +5119,19 @@ fn release_files_keep_one_name_everywhere() {
 }
 
 #[test]
+fn release_notes_cover_this_version() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let text = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    let latest = text.split("\n## ").nth(1).unwrap();
+    let (version, changes) = latest.split_once('\n').unwrap();
+    assert_eq!(version.trim(), concat!("v", env!("CARGO_PKG_VERSION")));
+    assert!(changes.lines().any(|l| l.starts_with("- ")));
+    assert!(!text.contains(['\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}']));
+    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    assert!(workflow.contains("../CHANGELOG.md"));
+}
+
+#[test]
 fn windows_setup_always_installs_for_all_users() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let installer = fs::read_to_string(root.join("packaging/HoverLibrary.iss")).unwrap();
@@ -5063,6 +5275,12 @@ fn release_workflow_builds_and_publishes_every_platform() {
         ] {
             let dir = tempdir().unwrap();
             fs::create_dir(dir.path().join("dist")).unwrap();
+            let changes = if built == 4 {
+                "# Changes\n\n## v9.9.10\n\n- Newer\n\n## v9.9.9\n\n- **First:** `H`\n- Second\n\n## v9.9.8\n\n- Older\n"
+            } else {
+                "# Changes\n\n## v9.9.8\n\n- Older\n"
+            };
+            fs::write(dir.path().join("CHANGELOG.md"), changes).unwrap();
             for file in &files[..built] {
                 fs::write(dir.path().join("dist").join(file), "").unwrap();
                 fs::write(dir.path().join("dist").join(format!("{file}.sig")), "").unwrap();
@@ -5109,6 +5327,9 @@ fn release_workflow_builds_and_publishes_every_platform() {
                 let notes = calls.split("--notes\n").nth(1).unwrap();
                 assert!(notes.starts_with("**Windows 10 and 11:** [HoverLibrary-Windows-Setup.exe](https://github.com/owner/app/releases/download/v9.9.9/HoverLibrary-Windows-Setup.exe)"), "{notes}");
                 assert_eq!(notes.contains("macOS"), built == 4);
+                let changed = "\n\n**What changed**\n\n- **First:** `H`\n- Second\n";
+                assert_eq!(notes.ends_with(changed), built == 4, "{notes}");
+                assert_eq!(notes.contains("What changed"), built == 4, "{notes}");
             }
         }
     }
@@ -5209,4 +5430,10146 @@ fn footnote_marks_never_hide_a_word_from_the_dictionary() {
         let (_, word) = frame(line.pos + row.pos.to_vec2() + vec2(x, row.size.y / 2.));
         assert_eq!(word, expected, "{at} {:?}", glyph.chr);
     }
+}
+
+#[test]
+fn passages_stay_with_their_book() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    for title in ["Other", "Quiet Garden"] {
+        fs::write(&path, STORY.replace("Quiet Garden", title)).unwrap();
+        lib.import(&path).unwrap();
+    }
+    let id = lib.books[0].id;
+    let mut kept = vec![
+        Passage {
+            start: 3,
+            stop: 9,
+            words: "First\nи “last” 本".into(),
+            thoughts: vec![(20000, "One\n\"two\"".into()), (20040, "Три".into())],
+            kept: 20000,
+            seen: 20030,
+            resting: true,
+        },
+        Passage {
+            start: 12,
+            stop: 15,
+            words: "last".into(),
+            thoughts: vec![],
+            kept: 20001,
+            seen: 0,
+            resting: false,
+        },
+    ];
+    let version = lib.version;
+    lib.update(id, Change::Passages(kept.clone())).unwrap();
+    assert!(lib.version > version);
+    assert_eq!(lib.books[0].passages, kept);
+    assert!(lib.books[1].passages.is_empty());
+    let version = lib.version;
+    lib.update(id, Change::Position(12, -4.5, 0.35)).unwrap();
+    assert_eq!(lib.version, version);
+    lib.update(id, Change::Open).unwrap();
+    lib.update(id, Change::Rename("Quiet Yard")).unwrap();
+    assert_eq!(lib.books[0].passages, kept);
+    kept[1].thoughts.push((20050, "Later".into()));
+    kept.remove(0);
+    kept.push(Passage {
+        start: 1,
+        stop: 4,
+        ..kept[0].clone()
+    });
+    lib.update(id, Change::Passages(kept.clone())).unwrap();
+    kept.swap(0, 1);
+    drop(lib);
+    let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert_eq!(lib.books[0].passages, kept);
+    let copy = Library::open(home.path(), other.path(), Some(&lib), false).unwrap();
+    assert_eq!(copy.books[0].passages, kept);
+    assert!(copy.books[1].passages.is_empty());
+    drop(copy);
+    fs::remove_file(other.path().join("library.db")).unwrap();
+    let copy = Library::open(home.path(), other.path(), None, true).unwrap();
+    assert_eq!(copy.books[0].passages, kept);
+    copy.db.execute_batch("DROP TABLE passages").unwrap();
+    drop(copy);
+    let copy = Library::open(home.path(), other.path(), None, true).unwrap();
+    assert_eq!(copy.books[0].passages, kept);
+    let meta = copy.books[0].dir.join("metadata.db");
+    drop(copy);
+    fs::remove_file(&meta).unwrap();
+    let mut copy = Library::open(home.path(), other.path(), None, true).unwrap();
+    assert_eq!(copy.books[0].passages, kept);
+    assert_eq!(
+        Connection::open(&meta)
+            .unwrap()
+            .query_row("SELECT group_concat(words) FROM passages", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "last,last"
+    );
+    copy.remove(copy.books[0].id).unwrap();
+    let left: i64 = copy
+        .db
+        .query_row("SELECT count(*) FROM passages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((left, copy.books.len()), (0, 1));
+    assert_eq!(lib.books[0].passages, kept);
+}
+
+#[test]
+fn libraries_without_passages_stay_unchanged() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Open).unwrap();
+    lib.update(id, Change::Position(12, -4.5, 0.35)).unwrap();
+    let files = [
+        root.path().join("library.db"),
+        lib.books[0].dir.join("metadata.db"),
+    ];
+    let tables = |file: &PathBuf| {
+        Connection::open(file)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name='passages'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    drop(lib);
+    let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert!(lib.books[0].passages.is_empty());
+    assert_eq!(files.each_ref().map(tables), [0, 0]);
+    lib.update(id, Change::Passages(vec![])).unwrap();
+    assert_eq!(files.each_ref().map(tables), [1, 1]);
+}
+
+#[test]
+fn passages_save_in_both_files_or_in_neither() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let first = vec![Passage {
+        start: 3,
+        stop: 9,
+        words: "First".into(),
+        thoughts: vec![(20000, "Mine".into())],
+        kept: 20000,
+        seen: 0,
+        resting: false,
+    }];
+    lib.update(id, Change::Passages(first.clone())).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    let words = |db: &Connection| {
+        db.query_row("SELECT group_concat(words) FROM passages", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let twice = [first.clone(), first.clone()].concat();
+    let version = lib.version;
+    assert!(lib.update(id, Change::Passages(twice)).is_err());
+    Connection::open(&meta)
+        .unwrap()
+        .execute_batch("UPDATE books SET digest='other'")
+        .unwrap();
+    let mut second = first.clone();
+    second[0].words = "Second".into();
+    assert!(lib.update(id, Change::Passages(second.clone())).is_err());
+    assert_eq!(lib.books[0].passages, first);
+    assert_eq!(lib.version, version);
+    assert_eq!(words(&lib.db), "First");
+    assert_eq!(words(&Connection::open(&meta).unwrap()), "First");
+    let digest = lib.books[0].digest.clone();
+    Connection::open(&meta)
+        .unwrap()
+        .execute("UPDATE books SET digest=?", [digest])
+        .unwrap();
+    lib.update(id, Change::Passages(second)).unwrap();
+    assert_eq!(words(&lib.db), "Second");
+    assert_eq!(words(&Connection::open(&meta).unwrap()), "Second");
+    drop(lib);
+    for file in [root.path().join("library.db"), meta] {
+        Connection::open(file)
+            .unwrap()
+            .execute("UPDATE passages SET thoughts='plain words'", [])
+            .unwrap();
+    }
+    let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert_eq!(
+        lib.books[0].passages[0].thoughts,
+        [(20000, "plain words".to_owned())]
+    );
+}
+
+#[test]
+fn damaged_files_never_lose_passages() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut expected = HashMap::new();
+    for n in 0..2 {
+        fs::write(&path, STORY.replace("Quiet Garden", &format!("Book {n}"))).unwrap();
+        let id = lib.import(&path).unwrap();
+        let kept: Vec<_> = (0..60)
+            .map(|i| Passage {
+                start: i * 10,
+                stop: i * 10 + 5,
+                words: format!("{n} {i} words by the river ").repeat(if i == 7 { 180 } else { 6 }),
+                thoughts: vec![(20000, format!("{n} {i} thought ").repeat(4))],
+                kept: 20000,
+                seen: 0,
+                resting: i % 2 == 0,
+            })
+            .collect();
+        lib.update(id, Change::Passages(kept.clone())).unwrap();
+        expected.insert(
+            lib.books
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap()
+                .digest
+                .clone(),
+            kept,
+        );
+    }
+    let meta = lib.books[0].dir.join("metadata.db");
+    let words: Vec<_> = expected[&lib.books[0].digest]
+        .iter()
+        .map(|p| p.words.clone())
+        .collect();
+    drop(lib);
+    for file in [root.path().join("library.db"), meta.clone()] {
+        let good = fs::read(&file).unwrap();
+        let mut rebuilt = 0;
+        for page in 0..good.len() / 4096 {
+            let mut bad = good.clone();
+            bad[page * 4096..(page + 1) * 4096].fill(0xa5);
+            fs::write(&file, &bad).unwrap();
+            let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+            for book in &lib.books {
+                assert!(book.passages == expected[&book.digest], "{page} {file:?}");
+            }
+            if let Some(damaged) = &lib.recovered {
+                rebuilt += 1;
+                fs::remove_file(damaged).unwrap();
+            }
+            drop(lib);
+            let saved: rusqlite::Result<Vec<String>> = Connection::open(&meta)
+                .unwrap()
+                .prepare("SELECT words FROM passages ORDER BY start")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect();
+            assert!(saved.is_ok_and(|saved| saved == words), "{page} {file:?}");
+            rebuilt += usize::from(file == meta && fs::read(&file).unwrap() != bad);
+            fs::write(&file, &good).unwrap();
+        }
+        assert!(rebuilt > 4, "{rebuilt} {file:?}");
+    }
+}
+
+#[test]
+fn one_passage_returns_each_day() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut ids = vec![];
+    for title in ["Other", "Quiet Garden"] {
+        fs::write(&path, STORY.replace("Quiet Garden", title)).unwrap();
+        ids.push(lib.import(&path).unwrap());
+    }
+    lib.update(ids[1], Change::Open).unwrap();
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let local: String = lib
+        .db
+        .query_row(
+            "SELECT date(?*86400,'unixepoch')=date('now','localtime')",
+            [today],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        .to_string();
+    assert_eq!(local, "1");
+    for hour in 0..24 {
+        let at = 1_790_000_000 + hour * 3600;
+        let day = TODAY.replace("'now'", &format!("{at},'unixepoch'"));
+        let same: bool = lib
+            .db
+            .query_row(
+                &format!(
+                    "SELECT date(({day})*86400,'unixepoch')=date({at},'unixepoch','localtime')"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(same, "{hour}");
+    }
+    let passage = |start: usize, kept: i64| Passage {
+        start,
+        stop: start + 5,
+        words: format!("Passage {start}"),
+        thoughts: vec![],
+        kept,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(
+        ids[1],
+        Change::Passages(vec![passage(0, today), passage(10, today - 1)]),
+    )
+    .unwrap();
+    let mut other = passage(20, today - 9);
+    other.thoughts = vec![(today - 2, "Later thought".into())];
+    lib.update(ids[0], Change::Passages(vec![other])).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Strong", "SemiBold", "Medium", "Regular", "Icons",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut show = |app: &mut App, day: i64, width: f32| -> Vec<String> {
+        app.day = (today + day, Some(Instant::now()));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with("Passage") => {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let saved = |start: usize| -> (i64, i64) {
+        let index = Connection::open(root.path().join("library.db")).unwrap();
+        let seen = index
+            .query_row("SELECT seen FROM passages WHERE start=?", [start], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let digest: String = index
+            .query_row(
+                "SELECT digest FROM books JOIN passages ON book=id WHERE start=?",
+                [start],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dir = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(&digest[..12]))
+            .unwrap();
+        let volume = Connection::open(dir.join("metadata.db"))
+            .unwrap()
+            .query_row("SELECT seen FROM passages WHERE start=?", [start], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        (seen, volume)
+    };
+    app.launch = Entrance::DURATION;
+    for day in 0..5 {
+        assert!(show(&mut app, day, 1180.).is_empty(), "{day}");
+        assert_eq!(app.marked, None);
+    }
+    app.launch = 0.2;
+    show(&mut app, 5, 1180.);
+    assert_eq!((app.marked, saved(20)), (Some(ids[0]), (0, 0)));
+    app.launch = Entrance::DURATION;
+    assert_eq!(show(&mut app, 5, 1180.), ["Passage 20"]);
+    assert_eq!(saved(20), (today + 5, today + 5));
+    for day in 0..5 {
+        assert!(show(&mut app, day, 1180.).is_empty(), "{day}");
+    }
+    for _ in 0..3 {
+        assert_eq!(show(&mut app, 5, 1180.), ["Passage 20"]);
+    }
+    assert!(show(&mut app, 6, 1100.).is_empty());
+    assert_eq!(saved(10), (0, 0));
+    assert_eq!(show(&mut app, 6, 2048.), ["Passage 10"]);
+    assert_eq!(show(&mut app, 7, 1180.), ["Passage 0"]);
+    for day in [8, 20, 34] {
+        assert!(show(&mut app, day, 1180.).is_empty(), "{day}");
+    }
+    assert_eq!(show(&mut app, 35, 1180.), ["Passage 20"]);
+    assert_eq!(show(&mut app, 40, 1180.), ["Passage 10"]);
+    let books = &mut app.lib.as_mut().unwrap().books;
+    let book = books.iter_mut().find(|b| b.id == ids[1]).unwrap();
+    book.passages[1].resting = true;
+    assert!(show(&mut app, 40, 1180.).is_empty());
+    assert_eq!(show(&mut app, 41, 1180.), ["Passage 0"]);
+    assert!(show(&mut app, 64, 1180.).is_empty());
+    assert_eq!(show(&mut app, 65, 1180.), ["Passage 20"]);
+    assert_eq!(show(&mut app, 71, 1180.), ["Passage 0"]);
+    let books = &mut app.lib.as_mut().unwrap().books;
+    let book = books.iter_mut().find(|b| b.id == ids[1]).unwrap();
+    book.passages[1].resting = false;
+    book.passages[1].seen = today + 90000;
+    assert_eq!(show(&mut app, 72, 1180.), ["Passage 10"]);
+    let books = &mut app.lib.as_mut().unwrap().books;
+    for book in books.iter_mut() {
+        book.passages.clear();
+    }
+    books[0].passages.push(passage(30, today + 101));
+    assert!(show(&mut app, 100, 1180.).is_empty());
+    assert!(show(&mut app, 107, 1180.).is_empty());
+    assert_eq!(show(&mut app, 108, 1180.), ["Passage 30"]);
+    let books = &mut app.lib.as_mut().unwrap().books;
+    books[0].passages = vec![passage(40, today), passage(50, today)];
+    assert_eq!(show(&mut app, 200, 1180.), ["Passage 40"]);
+    app.lib.as_mut().unwrap().books[0].passages.remove(0);
+    assert!(show(&mut app, 200, 1180.).is_empty());
+    let mut app = App::new(
+        home.path().into(),
+        app.lib,
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.launch = Entrance::DURATION;
+    assert!(show(&mut app, 200, 1180.).is_empty());
+    assert_eq!(show(&mut app, 201, 1180.), ["Passage 50"]);
+}
+
+#[test]
+fn returning_passage_sits_beside_last_read() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Open).unwrap();
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let words = "Long words from a quiet garden ".repeat(40);
+    lib.update(
+        id,
+        Change::Passages(vec![Passage {
+            start: 14,
+            stop: 19,
+            words,
+            thoughts: vec![],
+            kept: today - 7,
+            seen: 0,
+            resting: false,
+        }]),
+    )
+    .unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.launch = Entrance::DURATION;
+    app.lettered = true;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Strong", "SemiBold", "Medium", "Regular", "Icons",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.;
+    let mut run = |app: &mut App, width: f32, events: Vec<Event>| {
+        time += 0.5;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes
+    };
+    for width in [1119., 1120., 1180., 1500., 2048., 3000.] {
+        run(&mut app, width, vec![]);
+        let shapes = run(&mut app, width, vec![]);
+        let panels: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() == 200. && r.corner_radius.nw == 16 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let labels: HashMap<_, _> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    Some((t.galley.text(), Rect::from_min_size(t.pos, t.galley.size())))
+                }
+                _ => None,
+            })
+            .collect();
+        if width < 1120. {
+            assert_eq!(panels.len(), 1, "{width}");
+            assert!(!labels.contains_key("From Your Notebook"));
+            assert_eq!(panels[0].right(), width - 40.);
+            continue;
+        }
+        let [reading, card] = panels[..] else {
+            panic!("{width} {panels:?}")
+        };
+        assert_eq!(card.left() - reading.right(), 24., "{width}");
+        assert_eq!(card.y_range(), reading.y_range());
+        assert!(card.width() >= 340. && card.width() <= 520.);
+        assert!(card.right() <= width - 40. && (width > 1700. || card.right() == width - 40.));
+        assert!(reading.width() > 640. && reading.width() <= 1100.);
+        assert!(reading.contains_rect(labels["Continue Reading"]));
+        assert!(card.contains_rect(labels["From Your Notebook"]));
+        let quote = labels
+            .iter()
+            .find(|(t, _)| t.starts_with("Long words"))
+            .unwrap()
+            .1;
+        assert!(card.shrink(16.).contains_rect(*quote), "{quote:?} {card:?}");
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|s| {
+                    matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Quiet Garden" && card.contains(t.pos))
+                })
+                .count(),
+            1
+        );
+    }
+    for (x, opens) in [(400., true), (764., false), (1000., false)] {
+        app.reader = None;
+        app.note = None;
+        for _ in 0..3 {
+            run(&mut app, 1180., vec![]);
+        }
+        let at = pos2(x, 200.);
+        app.fade.clear();
+        run(&mut app, 1180., vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            run(
+                &mut app,
+                1180.,
+                vec![Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(app.reader.is_some(), opens, "{x}");
+        assert_eq!(app.note.is_some(), x == 1000., "{x}");
+    }
+    app.note = None;
+    for width in [1120., 1180., 2048.] {
+        app.naming = Some((id, "Quiet Garden".into(), Instant::now(), false));
+        run(&mut app, width, vec![]);
+        let shapes = run(&mut app, width, vec![]);
+        let field = shapes.iter().find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.stroke.width == 3. => Some(r.rect),
+            _ => None,
+        });
+        let label = shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Continue Reading" => Some(t.pos.x),
+            _ => None,
+        });
+        assert!(field.unwrap().right() < label.unwrap(), "{width}");
+    }
+}
+
+#[test]
+fn notebook_button_fits_every_window() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for (key, bytes) in [
+        (
+            "Medium",
+            include_bytes!(concat!(env!("OUT_DIR"), "/Inter-500.ttf")).as_slice(),
+        ),
+        (
+            "SemiBold",
+            include_bytes!(concat!(env!("OUT_DIR"), "/Inter-600.ttf")).as_slice(),
+        ),
+        (
+            "Display",
+            include_bytes!(concat!(env!("OUT_DIR"), "/InterDisplay-700.ttf")).as_slice(),
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(key.into(), FontData::from_static(bytes).into());
+        fonts
+            .families
+            .insert(FontFamily::Name(key.into()), vec![key.into()]);
+    }
+    for name in ["Strong", "Icons"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    for width in (560..1300).step_by(4) {
+        let width = width as f32;
+        let mut tops = vec![];
+        for pending in [false, true] {
+            app.updates = Some(UpdateCheck {
+                available: pending.then(|| Version::new(12, 10, 10)),
+                failed: None,
+            });
+            let mut labels: HashMap<String, Rect> = HashMap::new();
+            let mut plants = Rect::NOTHING;
+            for _ in 0..2 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 500.))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+                app.garden.as_mut().unwrap().days = 5000;
+                app.garden.as_mut().unwrap().elapsed = 4.;
+                labels = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => Some((
+                            t.galley.text().to_owned(),
+                            Rect::from_min_size(t.pos, t.galley.size()),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                plants = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Circle(c) => Some(c.visual_bounding_rect()),
+                        _ => None,
+                    })
+                    .fold(Rect::NOTHING, Rect::union);
+            }
+            let row = [
+                "Library",
+                concat!("v", env!("CARGO_PKG_VERSION")),
+                "v12.10.10 available",
+                "Update and restart",
+                "Check for updates",
+                "Notebook",
+                "Library Folder…",
+                " Add Book",
+            ];
+            let shown: Vec<_> = row.iter().filter_map(|t| labels.get(*t)).collect();
+            assert_eq!(shown.len(), if pending { 8 } else { 6 }, "{width}");
+            for (i, a) in shown.iter().enumerate() {
+                assert!(a.left() > 0. && a.right() < width, "{width} {a:?}");
+                assert!(
+                    !plants.intersects(**a) || i == 0,
+                    "{width} {plants:?} {a:?}"
+                );
+                for b in &shown[i + 1..] {
+                    let apart = a.expand2(vec2(3., -1.));
+                    assert!(
+                        !apart.intersects(b.expand2(vec2(3., -1.))),
+                        "{width} {a:?} {b:?}"
+                    );
+                }
+            }
+            tops.push(labels["Notebook"].top());
+        }
+        let [check, notebook, folder, add] = ["check", "notebook", "folder", "add"]
+            .map(|name| ctx.read_response(Id::new(name)).unwrap().rect);
+        assert_eq!(add.left() - folder.right(), 12., "{width}");
+        for (a, b) in [(check, notebook), (notebook, folder)] {
+            if (a.center().y - b.center().y).abs() < 1. && a.right() < b.left() {
+                assert_eq!(b.left() - a.right(), 12., "{width}");
+            }
+        }
+        assert_eq!(tops[0], tops[1], "{width}");
+    }
+}
+
+#[test]
+fn delete_question_mentions_kept_passages() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut ids = vec![];
+    for title in ["Other", "Quiet Garden"] {
+        fs::write(&path, STORY.replace("Quiet Garden", title)).unwrap();
+        ids.push(lib.import(&path).unwrap());
+    }
+    lib.update(
+        ids[1],
+        Change::Passages(vec![Passage {
+            start: 14,
+            stop: 19,
+            words: "First".into(),
+            thoughts: vec![],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        }]),
+    )
+    .unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Strong", "SemiBold", "Medium", "Regular", "Icons",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    for (n, id) in ids.into_iter().enumerate() {
+        app.dialog = Dialog::Delete(id, "Book".into());
+        let mut said = false;
+        for _ in 0..3 {
+            let out = ctx.run(RawInput::default(), |ctx| app.update(ctx, &mut frame));
+            said = out.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("the passages you kept from this book"))
+            });
+        }
+        assert_eq!(said, n == 1);
+    }
+}
+
+#[test]
+fn notebook_groups_passages_and_opens_books_without_moving_the_place() {
+    use eframe::App as _;
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let late = "SELECT strftime('%H%M%S','now','localtime')>='235950'";
+    if lib.db.query_row(late, [], |r| r.get(0)).unwrap() {
+        std::thread::sleep(Duration::from_secs(12));
+    }
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let mut ids = vec![];
+    for n in 0..3 {
+        let path = home.path().join("test.fb2");
+        let story = STORY.replace("Quiet Garden", &format!("Book {n}"));
+        fs::write(
+            &path,
+            story.replace("First", &"<p>Garden text and more words</p>".repeat(90)),
+        )
+        .unwrap();
+        ids.push(lib.import(&path).unwrap());
+    }
+    for n in [2, 0, 1] {
+        lib.update(ids[n], Change::Open).unwrap();
+        lib.update(ids[n], Change::Position(900, -5., 0.45))
+            .unwrap();
+    }
+    let passage = |start: usize, words: &str, thoughts: &[(i64, &str)], resting: bool| Passage {
+        start,
+        stop: start + 20,
+        words: words.into(),
+        thoughts: thoughts.iter().map(|t| (t.0, t.1.to_owned())).collect(),
+        kept: today - 500,
+        seen: 0,
+        resting,
+    };
+    lib.update(
+        ids[0],
+        Change::Passages(vec![
+            passage(400, "Later words", &[], false),
+            passage(
+                30,
+                "Earlier words",
+                &[(today - 400, "Old view"), (today - 1, "New view")],
+                false,
+            ),
+        ]),
+    )
+    .unwrap();
+    let other = passage(60, "Other words", &[(today, "First view")], true);
+    lib.update(ids[1], Change::Passages(vec![other])).unwrap();
+    let place = |app: &App| {
+        let lib = app.lib.as_ref().unwrap();
+        let rows: Vec<(i64, i64, f64, f64, f64)> = lib
+            .db
+            .prepare("SELECT id,anchor,shift,progress,opened FROM books ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (rows, lib.books.iter().map(|b| b.id).collect::<Vec<_>>())
+    };
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Inter",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut texts: Vec<(Rect, String)> = ctx
+            .run(input, |ctx| app.update(ctx, &mut frame))
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                    t.galley.text().to_owned(),
+                )),
+                _ => None,
+            })
+            .collect();
+        texts.sort_by(|a, b| {
+            (a.0.top(), a.0.left())
+                .partial_cmp(&(b.0.top(), b.0.left()))
+                .unwrap()
+        });
+        texts
+    };
+    let mut click = |app: &mut App, name: &str| {
+        let at = run(app, vec![])
+            .into_iter()
+            .find(|t| t.1 == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .0
+            .center();
+        for _ in 0..30 {
+            run(app, vec![Event::PointerMoved(at)]);
+        }
+        for pressed in [true, false] {
+            let event = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(app, vec![event]);
+        }
+        app.fade.clear();
+        run(app, vec![])
+    };
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let saved = place(&app);
+    assert_eq!(saved.1, [ids[1], ids[0], ids[2]]);
+    let page = click(&mut app, "Notebook");
+    let words: Vec<&str> = page
+        .iter()
+        .filter(|t| t.0.top() >= 96.)
+        .map(|t| t.1.as_str())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "Book 1",
+            "Анна Рид",
+            "Other words",
+            "Today",
+            "·",
+            "Resting",
+            "First view",
+            "Book 0",
+            "Анна Рид",
+            "Earlier words",
+            "Yesterday",
+            "New view",
+            "Later words",
+        ]
+    );
+    for (name, id) in [
+        ("Later words", ids[0]),
+        ("New view", ids[0]),
+        ("Other words", ids[1]),
+    ] {
+        click(&mut app, name);
+        assert_eq!(app.reader.as_ref().map(|r| r.id), Some(id), "{name}");
+        assert_eq!(place(&app), saved);
+        app.fade.clear();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events: vec![escape.clone()],
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        assert!(app.reader.is_none() && app.notebook.is_some());
+        assert_eq!(place(&app), saved);
+    }
+    app.fade.clear();
+    let shelf = click(&mut app, "Library");
+    assert!(app.notebook.is_none());
+    assert!(shelf.iter().any(|t| t.1 == "Library Folder…"));
+    assert_eq!(place(&app), saved);
+}
+
+#[test]
+fn notebook_menu_and_clicks_do_one_thing_at_a_time() {
+    use eframe::App as _;
+    use library::Passage;
+    let mut frame = eframe::Frame::_new_kittest();
+    for dots in [false, true] {
+        for (row, label) in [
+            (0, "Open in Book"),
+            (0, "Reflect"),
+            (0, "Copy"),
+            (0, "Let It Rest"),
+            (1, "Let It Rest"),
+            (0, "Remove Passage…"),
+            (1, "Remove Passage"),
+            (2, "Let It Return"),
+            (0, ""),
+            (0, "Escape"),
+        ] {
+            let home = tempdir().unwrap();
+            let root = tempdir().unwrap();
+            let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+            for n in 0..5 {
+                let path = home.path().join("test.fb2");
+                fs::write(&path, STORY.replace("Quiet Garden", &format!("Book {n}"))).unwrap();
+                let id = lib.import(&path).unwrap();
+                let order = 4 - n;
+                lib.update(
+                    id,
+                    Change::Passages(vec![Passage {
+                        start: 3,
+                        stop: 12,
+                        words: format!("Words {order}"),
+                        thoughts: vec![(20000, "A thought".to_owned()); usize::from(order == 0)],
+                        kept: 20000,
+                        seen: 0,
+                        resting: order == 2,
+                    }]),
+                )
+                .unwrap();
+            }
+            let ids: Vec<i64> = lib.books.iter().map(|b| b.id).collect();
+            let before: Vec<Passage> = lib.books.iter().map(|b| b.passages[0].clone()).collect();
+            let title = lib.books[row].title.clone();
+            assert_eq!(before[row].words, format!("Words {row}"));
+            let mut app = App::new(
+                home.path().into(),
+                Some(lib),
+                Appearance::default(),
+                Dialog::None,
+                String::new(),
+            );
+            app.launch = Entrance::DURATION;
+            app.updates = Some(UpdateCheck {
+                available: None,
+                failed: None,
+            });
+            app.notebook = Some(Notebook::new());
+            let ctx = Context::default();
+            let mut fonts = FontDefinitions::default();
+            for name in [
+                "Display",
+                "Strong",
+                "SemiBold",
+                "Medium",
+                "Icons",
+                "Inter",
+                "Regular",
+                "Bold",
+                "Italic",
+                "BoldItalic",
+            ] {
+                let family = fonts.families[&FontFamily::Proportional].clone();
+                fonts.families.insert(FontFamily::Name(name.into()), family);
+            }
+            ctx.set_fonts(fonts);
+            let mut run = |app: &mut App, events: Vec<Event>| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| app.update(ctx, &mut frame))
+            };
+            let find = |out: &FullOutput, name: &str| {
+                out.shapes.iter().rev().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == name => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+            };
+            let click = |at: Pos2, button, pressed| Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(&mut app, vec![]);
+            let out = run(&mut app, vec![]);
+            let words = find(&out, &format!("Words {row}")).unwrap();
+            let at = if dots {
+                pos2(590. + 380. - 29., words.top() + 10.)
+            } else {
+                words.center()
+            };
+            let button = if dots {
+                PointerButton::Primary
+            } else {
+                PointerButton::Secondary
+            };
+            run(&mut app, vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                run(&mut app, vec![click(at, button, pressed)]);
+            }
+            run(&mut app, vec![]);
+            let out = run(&mut app, vec![]);
+            assert!(Popup::is_any_open(&ctx) && app.reader.is_none());
+            let escape = Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let mut copied = vec![];
+            let rules = |out: &FullOutput| -> Vec<f32> {
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.rect.width() == 3. => Some(r.rect.top()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let start = rules(&out);
+            let foot = |out: &FullOutput| {
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r)
+                        if r.rect.width() == 760. && r.rect.contains(pos2(400., start[row])) =>
+                    {
+                        Some(r.rect.bottom())
+                    }
+                    _ => None,
+                })
+            };
+            let edge = foot(&out).unwrap();
+            if label == "Escape" {
+                run(&mut app, vec![escape.clone()]);
+            } else {
+                let at = if label.is_empty() {
+                    find(&out, "Words 3").unwrap().center() + vec2(200., 0.)
+                } else {
+                    find(&out, label)
+                        .unwrap_or_else(|| panic!("{label}"))
+                        .center()
+                };
+                run(&mut app, vec![Event::PointerMoved(at)]);
+                for pressed in [true, false] {
+                    let out = run(&mut app, vec![click(at, PointerButton::Primary, pressed)]);
+                    for command in out.platform_output.commands {
+                        if let OutputCommand::CopyText(text) = command {
+                            copied.push(text);
+                        }
+                    }
+                }
+                if label.is_empty() {
+                    for pressed in [true, false] {
+                        run(&mut app, vec![click(at, PointerButton::Primary, pressed)]);
+                    }
+                    assert!(app.reader.is_none(), "second half of a double click");
+                    for _ in 0..40 {
+                        run(&mut app, vec![]);
+                    }
+                    assert!(app.reader.is_none() && app.notebook.is_some());
+                    for pressed in [true, false] {
+                        run(&mut app, vec![click(at, PointerButton::Primary, pressed)]);
+                    }
+                    assert_eq!(app.reader.as_ref().map(|r| r.id), Some(ids[3]));
+                    continue;
+                }
+            }
+            let out = run(&mut app, vec![]);
+            let faint = |out: &FullOutput| {
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == "Resting" => Some(t.opacity_factor),
+                        _ => None,
+                    })
+                    .fold(1., f32::min)
+            };
+            assert_eq!(faint(&out) < 0.5, label == "Let It Rest", "{label}");
+            if label.starts_with("Let It") {
+                assert!((foot(&out).unwrap() - edge).abs() < 14., "{label} {row}");
+            }
+            let mut path = vec![rules(&out)];
+            assert!(!Popup::is_any_open(&ctx), "{label}");
+            assert!(app.notebook.is_some(), "{label}");
+            assert_eq!(
+                app.reader.as_ref().map(|r| r.id),
+                (label == "Open in Book").then_some(ids[row]),
+                "{label}"
+            );
+            assert_eq!(
+                app.note.as_ref().map(|n| (n.book, n.start)),
+                (label == "Reflect").then_some((ids[row], 3)),
+                "{label}"
+            );
+            assert_eq!(
+                copied,
+                if label == "Copy" {
+                    vec![format!("Words {row}\n- {title}")]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                matches!(app.dialog, Dialog::Remove(id, 3) if id == ids[row]),
+                label == "Remove Passage…",
+                "{label}"
+            );
+            let lib = app.lib.as_ref().unwrap();
+            for (n, id) in ids.iter().enumerate() {
+                let book = lib.books.iter().find(|b| b.id == *id).unwrap();
+                let mut wanted = vec![before[n].clone()];
+                if n == row && label.starts_with("Let It") {
+                    wanted[0].resting = label == "Let It Rest";
+                }
+                if n == row && label == "Remove Passage" {
+                    wanted.clear();
+                }
+                assert_eq!(book.passages, wanted, "{label} {n}");
+            }
+            if label.starts_with("Let It") {
+                assert!(app.fade.is_empty(), "{label}");
+                while app.notebook.as_ref().unwrap().slide.is_some() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    path.push(rules(&run(&mut app, vec![])));
+                }
+                let travel = match row {
+                    0 => 0.,
+                    1 => 28.,
+                    _ => -28.,
+                };
+                assert!(path.iter().all(|p| p.len() == start.len()));
+                for n in 0..start.len() {
+                    let goal = start[n] + if n > row { travel } else { 0. };
+                    assert!((path.last().unwrap()[n] - goal).abs() < 0.01);
+                    assert!((path[0][n] - start[n]).abs() < 14., "{path:?}");
+                    let mut before = start[n];
+                    for step in &path {
+                        assert!((step[n] - before) * travel >= -0.01, "{path:?}");
+                        before = step[n];
+                    }
+                }
+                let out = run(&mut app, vec![]);
+                assert_eq!(faint(&out), 1.);
+                let resting = out
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Resting"));
+                assert_eq!(resting.count(), if label == "Let It Rest" { 2 } else { 0 });
+            }
+            if label == "Escape" {
+                run(&mut app, vec![escape]);
+                assert!(app.notebook.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_notebook_says_how_to_keep_a_passage() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    lib.import(&path).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.notebook = Some(Notebook::new());
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Strong", "SemiBold", "Medium", "Icons", "Inter", "Regular",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    for size in [vec2(560., 440.), vec2(1180., 800.), vec2(2048., 1100.)] {
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let at = screen.center();
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0., -5.),
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ] {
+            let input = RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            for text in [
+                "Notebook",
+                "No Passages Yet",
+                "Select text in a book, then press H to keep it.",
+            ] {
+                let place = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == text => {
+                            Some(Rect::from_min_size(t.pos, t.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{text}"));
+                assert!(screen.shrink(8.).contains_rect(place), "{text} {size}");
+                assert!(text == "Notebook" || (place.center().x - at.x).abs() < 2.);
+                assert_eq!(text == "Notebook", place.top() < 96.);
+            }
+        }
+        assert!(app.reader.is_none() && app.note.is_none() && app.notebook.is_some());
+    }
+}
+
+#[test]
+fn notebook_scrolls_by_wheel_keys_and_bar_within_its_limits() {
+    use eframe::App as _;
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let list = (0..60)
+        .map(|n| Passage {
+            start: n * 100,
+            stop: n * 100 + 50,
+            words: format!("Words {n}"),
+            thoughts: vec![],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        })
+        .collect();
+    lib.update(id, Change::Passages(list)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.notebook = Some(Notebook::new());
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Strong", "SemiBold", "Medium", "Icons", "Inter", "Regular",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        app.notebook.as_mut().unwrap().at -= Duration::from_millis(40);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.update(ctx, &mut frame))
+    };
+    let mut settle = |app: &mut App, events: Vec<Event>| {
+        run(app, events);
+        for _ in 0..200 {
+            run(app, vec![]);
+            if !app.notebook.as_ref().unwrap().scroll.4 {
+                break;
+            }
+        }
+        let out = run(app, vec![]);
+        let (place, .., moving) = app.notebook.as_ref().unwrap().scroll;
+        assert!(!moving);
+        let last = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Words 59" => Some(t.pos.y + t.galley.size().y),
+            _ => None,
+        });
+        (place, last)
+    };
+    let key = |key, times: usize, modifiers| -> Vec<Event> {
+        (0..=times)
+            .map(|n| Event::Key {
+                key,
+                physical_key: None,
+                pressed: n < times,
+                repeat: false,
+                modifiers,
+            })
+            .collect()
+    };
+    let wheel = |unit, y| Event::MouseWheel {
+        unit,
+        delta: vec2(0., y),
+        modifiers: Modifiers::NONE,
+    };
+    let none = Modifiers::NONE;
+    settle(&mut app, vec![]);
+    let rows = &app.notebook.as_ref().unwrap().rows;
+    let content = rows.last().map(|r| r.2 + r.3).unwrap() + 40.;
+    let most = content - 704.;
+    assert!(most > 2000.);
+    assert_eq!(settle(&mut app, key(Key::ArrowUp, 1, none)).0, 0.);
+    assert_eq!(
+        settle(&mut app, vec![wheel(MouseWheelUnit::Line, -1.)]).0,
+        0.,
+        "the pointer is elsewhere"
+    );
+    settle(&mut app, vec![Event::PointerMoved(pos2(500., 400.))]);
+    assert_eq!(
+        settle(&mut app, vec![wheel(MouseWheelUnit::Line, -1.)]).0,
+        144.
+    );
+    assert_eq!(
+        settle(&mut app, vec![wheel(MouseWheelUnit::Point, 44.)]).0,
+        100.
+    );
+    let mut expected = 100.;
+    for (events, step) in [
+        (key(Key::ArrowDown, 1, none), 90.),
+        (key(Key::ArrowDown, 3, none), 150.),
+        (key(Key::ArrowUp, 1, none), -90.),
+        (key(Key::PageDown, 1, none), 624.),
+        (key(Key::PageDown, 5, none), 624.),
+        (key(Key::PageUp, 1, none), -624.),
+        (key(Key::Space, 1, none), 624.),
+        (key(Key::Space, 1, Modifiers::SHIFT), -624.),
+        (key(Key::PageUp, 1, none), -624.),
+        (key(Key::ArrowDown, 1, Modifiers::CTRL), 0.),
+        (key(Key::H, 1, none), 0.),
+    ] {
+        expected += step;
+        let place = settle(&mut app, events.clone()).0;
+        assert!((place - expected).abs() < 0.01, "{events:?} {place}");
+    }
+    let (place, last) = settle(&mut app, key(Key::End, 1, none));
+    assert!((place - most).abs() < 0.6);
+    assert!((800. - 40. - 14. - last.unwrap()).abs() < 2., "{last:?}");
+    for events in [
+        vec![wheel(MouseWheelUnit::Line, -50.)],
+        key(Key::PageDown, 1, none),
+    ] {
+        assert!((settle(&mut app, events).0 - most).abs() < 0.6);
+    }
+    let up = vec![wheel(MouseWheelUnit::Line, 500.)];
+    assert_eq!(settle(&mut app, up).0, 0.);
+    settle(&mut app, key(Key::End, 1, none));
+    assert_eq!(settle(&mut app, key(Key::Home, 1, none)).0, 0.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let low = pos2(1171., 700.);
+    settle(&mut app, vec![Event::PointerMoved(low)]);
+    settle(&mut app, vec![button(low, true)]);
+    let (place, _) = settle(&mut app, vec![button(low, false)]);
+    assert!((place - 704.).abs() < 0.6, "{place}");
+    settle(&mut app, key(Key::Home, 1, none));
+    let grip = pos2(1171., 110.);
+    for event in [
+        Event::PointerMoved(grip),
+        button(grip, true),
+        Event::PointerMoved(pos2(1171., 200.)),
+    ] {
+        settle(&mut app, vec![event]);
+    }
+    let (place, _) = settle(&mut app, vec![Event::PointerMoved(pos2(1171., 300.))]);
+    let room = 698. - 698. * 704. / content;
+    assert!((place - 190. / room * most).abs() < 1., "{place}");
+    settle(&mut app, vec![Event::PointerMoved(pos2(1171., 2000.))]);
+    let (place, _) = settle(&mut app, vec![button(pos2(1171., 2000.), false)]);
+    assert!((place - most).abs() < 0.6, "{place}");
+    assert!(app.notebook.as_ref().unwrap().grip.is_none());
+    assert!(app.reader.is_none());
+    settle(&mut app, key(Key::Home, 1, none));
+    app.error = "Something went wrong".into();
+    settle(&mut app, vec![]);
+    assert_eq!(settle(&mut app, key(Key::End, 1, none)).0, 0.);
+    let blocked = vec![wheel(MouseWheelUnit::Line, -9.)];
+    assert_eq!(settle(&mut app, blocked).0, 0.);
+}
+
+#[test]
+fn notebook_rows_match_their_measured_heights_and_glide_exactly() {
+    use eframe::App as _;
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    for n in 0..4 {
+        let path = home.path().join("test.fb2");
+        let title = format!("Book {n} {}", "with a very long name ".repeat(n * 4));
+        fs::write(&path, STORY.replace("Quiet Garden", title.trim())).unwrap();
+        let id = lib.import(&path).unwrap();
+        let list = (0..5)
+            .map(|k| Passage {
+                start: k * 9000,
+                stop: k * 9000 + 50,
+                words: format!("Row {n}{k} {}\nand more", "slow words ".repeat(k * k * 30)),
+                thoughts: vec![(20000, "quiet thoughts ".repeat(1 + k * 20)); k % 3],
+                kept: 20000,
+                seen: 0,
+                resting: k % 2 == 1,
+            })
+            .collect();
+        lib.update(id, Change::Passages(list)).unwrap();
+    }
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Strong", "SemiBold", "Medium", "Icons", "Inter", "Regular",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    for (width, ratio) in [
+        (560., 1.),
+        (560., 1.25),
+        (760., 1.5),
+        (1180., 1.),
+        (1180., 1.75),
+        (2048., 1.25),
+    ] {
+        app.notebook = Some(Notebook::new());
+        let mut checked = std::collections::BTreeSet::new();
+        for frames in 0..400 {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+                focused: true,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ratio);
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            let notebook = app.notebook.as_mut().unwrap();
+            let place = notebook.scroll.0;
+            let rows = &notebook.rows;
+            assert_eq!(rows.len(), 4 * 6);
+            assert!(rows.windows(2).all(|w| w[0].2 + w[0].3 <= w[1].2));
+            let texts: Vec<Rect> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) if s.clip_rect.top() > 90. => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if frames > 0 {
+                for (n, row) in rows.iter().enumerate() {
+                    let top = 96. + row.2 - place;
+                    if top < 95.9 || top + row.3 > 799. {
+                        continue;
+                    }
+                    let inside: Vec<_> = texts
+                        .iter()
+                        .filter(|t| t.top() >= top - 1. && t.top() < top + row.3)
+                        .collect();
+                    let first = inside.iter().map(|t| t.top()).fold(f32::MAX, f32::min);
+                    let last = inside.iter().map(|t| t.bottom()).fold(0., f32::max);
+                    let foot = if row.1.is_some() { 14. } else { 6. };
+                    assert!((first - top - 14.).abs() < 1.5, "{width} {ratio} {n}");
+                    assert!(
+                        (top + row.3 - foot - last).abs() < 1.5,
+                        "{width} {ratio} {n}"
+                    );
+                    checked.insert(n);
+                }
+                let content = rows.last().map(|r| r.2 + r.3).unwrap() + 40.;
+                if place >= content - 704. - 1. {
+                    break;
+                }
+                let next = ((place + 90.) * ratio).round() / ratio;
+                notebook.scroll = (next, next, next, next, false);
+            }
+        }
+        assert_eq!(checked.len(), 4 * 6, "{width} {ratio}");
+        let notebook = app.notebook.as_mut().unwrap();
+        notebook.scroll = (40., 340., 40., 40., true);
+        notebook.pull = 14.;
+        let mut offsets = vec![];
+        for _ in 0..12 {
+            app.notebook.as_mut().unwrap().at = Instant::now() - Duration::from_millis(5);
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+                focused: true,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ratio);
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            let (place, .., moving) = app.notebook.as_ref().unwrap().scroll;
+            let exact = (96. + app.notebook.as_ref().unwrap().rows[1].2 - place) * ratio;
+            if !moving || exact.fract() < 0.05 || exact.fract() > 0.95 {
+                continue;
+            }
+            let glyphs = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Mesh(m) if s.clip_rect.top() > 90. && m.vertices.len() > 40 => {
+                        m.vertices.iter().map(|v| v.pos.y).min_by(f32::total_cmp)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(glyphs.len() > 2, "{width} {ratio}");
+            offsets.push(glyphs.iter().map(|y| y + place).collect::<Vec<_>>());
+        }
+        assert!(offsets.len() > 4, "{width} {ratio}");
+        for pair in offsets.windows(2) {
+            for y in &pair[0] {
+                let shift = pair[1]
+                    .iter()
+                    .map(|n| (n - y).abs())
+                    .fold(f32::MAX, f32::min);
+                assert!(shift < 0.02 || shift > 5., "{width} {ratio} {shift}");
+            }
+        }
+    }
+}
+
+#[test]
+fn notebook_view_stays_put_when_passages_change() {
+    use eframe::App as _;
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut ids = vec![];
+    for n in 0..3 {
+        let path = home.path().join("test.fb2");
+        let story = STORY.replace("Quiet Garden", &format!("Book {n}"));
+        fs::write(
+            &path,
+            story.replace("First", &"<p>Garden text and more words</p>".repeat(90)),
+        )
+        .unwrap();
+        let id = lib.import(&path).unwrap();
+        ids.push(id);
+        let list = (0..20)
+            .map(|k| Passage {
+                start: k * 100,
+                stop: k * 100 + 50,
+                words: format!("Row {n} {k} {}", "slow words ".repeat(12 + k)),
+                thoughts: vec![],
+                kept: 20000,
+                seen: 0,
+                resting: false,
+            })
+            .collect();
+        lib.update(id, Change::Passages(list)).unwrap();
+    }
+    ids.reverse();
+    assert_eq!(lib.books.iter().map(|b| b.id).collect::<Vec<_>>(), ids);
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.notebook = Some(Notebook::new());
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Inter",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, width: f32, events: Vec<Event>| {
+        app.fade.clear();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut rows: Vec<(String, f32)> = ctx
+            .run(input, |ctx| app.update(ctx, &mut frame))
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with("Row") => Some((
+                    t.galley
+                        .text()
+                        .split_whitespace()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    t.pos.y,
+                )),
+                _ => None,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        rows
+    };
+    run(&mut app, 1180., vec![]);
+    run(&mut app, 1180., vec![]);
+    let notebook = app.notebook.as_mut().unwrap();
+    let place = (notebook.rows[24].2 + 20.).round();
+    notebook.scroll = (place, place, place, place, false);
+    let before = run(&mut app, 1180., vec![]);
+    assert_eq!(before[0].0, "Row 1 2");
+    let lib = app.lib.as_mut().unwrap();
+    let mut list = lib.books[0].passages.clone();
+    list.remove(3);
+    list[5].resting = true;
+    list[9].thoughts.push((20001, "A longer view".into()));
+    lib.update(ids[0], Change::Passages(list)).unwrap();
+    assert_eq!(run(&mut app, 1180., vec![]), before);
+    let lib = app.lib.as_mut().unwrap();
+    let mut list = lib.books[1].passages.clone();
+    list.remove(4);
+    lib.update(ids[1], Change::Passages(list)).unwrap();
+    let after = run(&mut app, 1180., vec![]);
+    assert_eq!(after[..2], before[..2]);
+    assert_eq!(after[2].0, "Row 1 5");
+    assert_eq!(after[2].1, before[2].1);
+    for width in [700., 1500., 1180.] {
+        let narrow = run(&mut app, width, vec![]);
+        assert_eq!(narrow[0].0, before[0].0, "{width}");
+        assert!((narrow[0].1 - before[0].1).abs() < 1.);
+    }
+    let notebook = app.notebook.as_mut().unwrap();
+    let header = notebook
+        .rows
+        .iter()
+        .rposition(|r| r.0 == 1 && r.1.is_none());
+    let place = (notebook.rows[header.unwrap()].2 - 60.).round();
+    notebook.scroll = (place, place, place, place, false);
+    for reordered in [false, true] {
+        let view = run(&mut app, 1180., vec![]);
+        assert_eq!(view[0].0, "Row 2 19");
+        let row = view[2].clone();
+        assert!(row.0.starts_with("Row 1"), "{view:?}");
+        let at = pos2(500., row.1 + 10.);
+        for _ in 0..30 {
+            run(&mut app, 1180., vec![Event::PointerMoved(at)]);
+        }
+        let view = run(&mut app, 1180., vec![]);
+        for pressed in [true, false] {
+            let event = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(&mut app, 1180., vec![event]);
+        }
+        assert_eq!(app.reader.as_ref().map(|r| r.id), Some(ids[1]));
+        run(&mut app, 1180., vec![]);
+        let lib = app.lib.as_mut().unwrap();
+        if reordered {
+            lib.update(ids[1], Change::Open).unwrap();
+            assert_eq!(lib.books[0].id, ids[1]);
+        }
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        run(&mut app, 1180., vec![escape]);
+        assert!(app.reader.is_none());
+        let back = run(&mut app, 1180., vec![]);
+        if reordered {
+            let same = back.iter().find(|r| r.0 == row.0);
+            assert!((same.unwrap().1 - row.1).abs() <= 61.);
+        } else {
+            assert_eq!(back, view);
+        }
+    }
+    let lib = app.lib.as_mut().unwrap();
+    for id in &ids[..2] {
+        lib.update(*id, Change::Passages(vec![])).unwrap();
+    }
+    let list = lib.books.iter().find(|b| b.id == ids[2]).unwrap().passages[..2].to_vec();
+    lib.update(ids[2], Change::Passages(list)).unwrap();
+    let left = run(&mut app, 1180., vec![]);
+    assert_eq!(left.len(), 2);
+    assert_eq!(app.notebook.as_ref().unwrap().scroll.0, 0.);
+}
+
+#[test]
+fn long_notebooks_lay_out_only_the_rows_in_view() {
+    use eframe::App as _;
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let list = (0..1000)
+        .map(|n| Passage {
+            start: n * 100,
+            stop: n * 100 + 50,
+            words: format!("Words {n} {}", "that go on ".repeat(40)),
+            thoughts: vec![(20000, "A thought".into())],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        })
+        .collect();
+    lib.update(id, Change::Passages(list)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.notebook = Some(Notebook::new());
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Strong", "SemiBold", "Medium", "Icons", "Inter", "Regular",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut measured = 0;
+    for step in 0..60 {
+        if step > 3 {
+            let place = step as f32 * 2000.;
+            app.notebook.as_mut().unwrap().scroll = (place, place, place, place, false);
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        let rows = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("Words")))
+            .count();
+        assert!((2..14).contains(&rows), "{step} {rows}");
+        if step > 3 {
+            let cached = ctx.fonts(|f| f.num_galleys_in_cache());
+            measured = measured.max(cached);
+        }
+    }
+    assert!(measured < 200, "{measured}");
+    assert_eq!(app.notebook.as_ref().unwrap().rows.len(), 1001);
+}
+
+#[test]
+fn notebook_rows_answer_the_pointer_and_ignore_drags() {
+    use eframe::App as _;
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let list = (0..40)
+        .map(|n| Passage {
+            start: n * 100,
+            stop: n * 100 + 50,
+            words: format!("Words {n}"),
+            thoughts: vec![],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        })
+        .collect();
+    lib.update(id, Change::Passages(list)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.notebook = Some(Notebook::new());
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Inter",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        let mut state = (CursorIcon::Default, 0, false, false);
+        for n in 0..12 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                focused: true,
+                events: if n == 0 { events.clone() } else { vec![] },
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            state = (out.platform_output.cursor_icon, 0, false, false);
+            for shape in &out.shapes {
+                match &shape.shape {
+                    Shape::Circle(_) => state.1 += 1,
+                    Shape::Rect(r) if r.rect.width() == 760. => state.2 = true,
+                    Shape::Rect(r) if r.rect.min.y == 95. && r.rect.height() == 1. => {
+                        state.3 = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        state
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let row = pos2(400., 195.);
+    let calm = (CursorIcon::Default, 0, false, false);
+    let hand = (CursorIcon::PointingHand, 3, true, false);
+    assert_eq!(run(&mut app, vec![]), calm);
+    assert_eq!(run(&mut app, vec![Event::PointerMoved(row)]), hand);
+    let gap = pos2(400., 130.);
+    assert_eq!(run(&mut app, vec![Event::PointerMoved(gap)]), calm);
+    run(&mut app, vec![Event::PointerMoved(row)]);
+    run(&mut app, vec![button(row, true)]);
+    let far = row + vec2(120., 4.);
+    run(&mut app, vec![Event::PointerMoved(far)]);
+    run(&mut app, vec![button(far, false)]);
+    assert!(app.reader.is_none(), "a drag across the words");
+    run(&mut app, vec![Event::PointerMoved(pos2(400., 90.))]);
+    app.notebook.as_mut().unwrap().scroll = (92., 92., 92., 92., false);
+    assert_eq!(run(&mut app, vec![]), (CursorIcon::Default, 0, false, true));
+    for at in [pos2(400., 90.), pos2(400., 94.)] {
+        run(&mut app, vec![Event::PointerMoved(at)]);
+        run(&mut app, vec![button(at, true)]);
+        run(&mut app, vec![button(at, false)]);
+        assert!(app.reader.is_none(), "a row behind the header");
+    }
+    let at = pos2(400., 110.);
+    run(&mut app, vec![Event::PointerMoved(at)]);
+    run(&mut app, vec![button(at, true)]);
+    run(&mut app, vec![button(at, false)]);
+    assert_eq!(app.reader.as_ref().map(|r| r.id), Some(id));
+}
+
+#[test]
+fn thoughts_are_saved_on_every_way_out() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let mut frame = eframe::Frame::_new_kittest();
+    for way in [
+        "Done",
+        "escape",
+        "outside",
+        "wheel",
+        "enter",
+        "pause",
+        "window",
+        "Library",
+        "page escape",
+        "page enter",
+    ] {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        fs::write(
+            &path,
+            STORY.replace("First", &"<p>Garden text and more words</p>".repeat(60)),
+        )
+        .unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let id = lib.import(&path).unwrap();
+        let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+        let passage = Passage {
+            start: 12,
+            stop: 23,
+            words: "Garden text".into(),
+            thoughts: vec![(today - 40, "I rush.".into())],
+            kept: today - 40,
+            seen: 0,
+            resting: false,
+        };
+        lib.update(id, Change::Passages(vec![passage])).unwrap();
+        let reader = Reader::open(&mut lib, id).unwrap();
+        let mut app = App::new(
+            home.path().into(),
+            Some(lib),
+            Appearance::default(),
+            Dialog::None,
+            String::new(),
+        );
+        if !["Library", "page escape", "page enter"].contains(&way) {
+            app.reader = Some(reader);
+        }
+        app.launch = Entrance::DURATION;
+        app.updates = Some(UpdateCheck {
+            available: None,
+            failed: None,
+        });
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in [
+            "Display",
+            "Inter",
+            "Strong",
+            "SemiBold",
+            "Medium",
+            "Icons",
+            "Regular",
+            "Bold",
+            "Italic",
+            "BoldItalic",
+        ] {
+            let family = fonts.families[&FontFamily::Proportional].clone();
+            fonts.families.insert(FontFamily::Name(name.into()), family);
+        }
+        ctx.set_fonts(fonts);
+        let mut run = |app: &mut App, close: bool, events: Vec<Event>| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            if close {
+                let port = input.viewports.entry(ViewportId::ROOT).or_default();
+                port.events.push(ViewportEvent::Close);
+            }
+            ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes
+        };
+        run(&mut app, false, vec![]);
+        app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+        for _ in 0..3 {
+            run(&mut app, false, vec![]);
+        }
+        let shapes = run(&mut app, false, vec![Event::Text("Slower now".into())]);
+        assert!(app.note.as_ref().unwrap().typed.is_some(), "{way}");
+        let stored = app.lib.as_ref().unwrap().books[0].passages[0].clone();
+        assert_eq!(stored.thoughts.len(), 1, "{way}");
+        let escape = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if key == Key::Enter {
+                Modifiers::CTRL
+            } else {
+                Modifiers::NONE
+            },
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let far = pos2(1100., 600.);
+        match way {
+            "Done" | "Library" => {
+                let at = shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == way => {
+                            Some(t.pos + t.galley.size() / 2.)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                run(&mut app, false, vec![Event::PointerMoved(at)]);
+                run(&mut app, false, vec![press(at, true)]);
+                assert!(app.note.is_some(), "{way}");
+                run(&mut app, false, vec![press(at, false)]);
+            }
+            "outside" => {
+                run(&mut app, false, vec![Event::PointerMoved(far)]);
+                run(&mut app, false, vec![press(far, true)]);
+            }
+            "wheel" => {
+                std::thread::sleep(Duration::from_millis(320));
+                run(&mut app, false, vec![Event::PointerMoved(far)]);
+                let wheel = Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0., -1.),
+                    modifiers: Modifiers::NONE,
+                };
+                run(&mut app, false, vec![wheel]);
+            }
+            "pause" => {
+                let began = Instant::now();
+                while app.note.as_ref().unwrap().typed.is_some() {
+                    assert!(began.elapsed() < Duration::from_secs(3));
+                    std::thread::sleep(Duration::from_millis(20));
+                    run(&mut app, false, vec![]);
+                }
+                assert!(began.elapsed() > Duration::from_millis(700));
+                let book = &app.lib.as_ref().unwrap().books[0];
+                assert_eq!(book.passages[0].thoughts[1].1, "Slower now");
+                for (event, saved) in [
+                    (Event::Text(" and ".into()), "Slower now and"),
+                    (Event::Ime(ImeEvent::Enabled), "Slower now and"),
+                    (
+                        Event::Ime(ImeEvent::Preedit("ni".into())),
+                        "Slower now and ni",
+                    ),
+                    (
+                        Event::Ime(ImeEvent::Commit("你".into())),
+                        "Slower now and 你",
+                    ),
+                    (escape(Key::Home), "Slower now and 你"),
+                    (Event::Text("So ".into()), "So Slower now and 你"),
+                    (Event::Text("then ".into()), "So then Slower now and 你"),
+                ] {
+                    run(&mut app, false, vec![event]);
+                    let note = app.note.as_mut().unwrap();
+                    note.typed = Instant::now().checked_sub(Duration::from_secs(1));
+                    run(&mut app, false, vec![]);
+                    let book = &app.lib.as_ref().unwrap().books[0];
+                    assert_eq!(book.passages[0].thoughts[1].1, saved);
+                }
+                run(&mut app, false, vec![escape(Key::Escape)]);
+            }
+            "window" => {
+                run(&mut app, true, vec![Event::Text("!".into())]);
+            }
+            "enter" | "page enter" => {
+                run(&mut app, false, vec![escape(Key::Enter)]);
+            }
+            _ => {
+                run(&mut app, false, vec![escape(Key::Escape)]);
+            }
+        }
+        assert_eq!(app.note.is_some(), way == "window", "{way}");
+        assert_eq!(
+            app.reader.is_none(),
+            way.contains("age") || way == "Library"
+        );
+        assert!(app.error.is_empty(), "{way}: {}", app.error);
+        let words = match way {
+            "pause" => "So then Slower now and 你",
+            "window" => "Slower now!",
+            _ => "Slower now",
+        };
+        let expected = vec![
+            (today - 40, "I rush.".to_owned()),
+            (today, words.to_owned()),
+        ];
+        let lib = app.lib.take().unwrap();
+        let meta = Connection::open(lib.books[0].dir.join("metadata.db")).unwrap();
+        drop(lib);
+        let text: String = meta
+            .query_row("SELECT thoughts FROM passages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<(i64, String)>>(&text).unwrap(),
+            expected,
+            "{way}"
+        );
+        drop(meta);
+        let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+        assert_eq!(lib.books[0].passages[0].thoughts, expected, "{way}");
+    }
+}
+
+#[test]
+fn thoughts_keep_their_days_and_continue_today() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let late = "SELECT strftime('%H%M%S','now','localtime')>='235950'";
+    if lib.db.query_row(late, [], |r| r.get(0)).unwrap() {
+        std::thread::sleep(Duration::from_secs(12));
+    }
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Inter", "Strong", "SemiBold", "Medium", "Icons", "Regular",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let key = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let typed = |text: &str| Event::Text(text.into());
+    let day = |n: i64, text: &str| (n, text.to_owned());
+    for (before, keys, after) in [
+        (
+            vec![day(today - 40, "Old"), day(today, "Once")],
+            vec![typed(" more")],
+            vec![day(today - 40, "Old"), day(today, "Once more")],
+        ),
+        (
+            vec![day(today - 40, "Old"), day(today - 1, "Newer")],
+            vec![
+                key(Key::Tab, Modifiers::SHIFT),
+                key(Key::Tab, Modifiers::SHIFT),
+                typed("er"),
+                key(Key::Tab, Modifiers::NONE),
+                typed("!"),
+            ],
+            vec![day(today - 40, "Older"), day(today - 1, "Newer!")],
+        ),
+        (
+            vec![day(today - 40, "Old"), day(today, "Once")],
+            vec![
+                key(Key::Tab, Modifiers::NONE),
+                key(
+                    Key::A,
+                    Modifiers {
+                        ctrl: true,
+                        command: true,
+                        ..Default::default()
+                    },
+                ),
+                key(Key::Backspace, Modifiers::NONE),
+                key(Key::Tab, Modifiers::NONE),
+                typed(" "),
+                key(Key::Enter, Modifiers::NONE),
+                typed("Второй день"),
+            ],
+            vec![day(today, "Once \nВторой день")],
+        ),
+        (
+            vec![day(today, "Morning"), day(today, "Noon")],
+            vec![typed(" ")],
+            vec![day(today, "Morning"), day(today, "Noon")],
+        ),
+        (
+            vec![day(today, "Only")],
+            vec![
+                key(
+                    Key::A,
+                    Modifiers {
+                        ctrl: true,
+                        command: true,
+                        ..Default::default()
+                    },
+                ),
+                key(Key::Delete, Modifiers::NONE),
+            ],
+            vec![],
+        ),
+    ] {
+        let passage = Passage {
+            start: 12,
+            stop: 24,
+            words: "First & last".into(),
+            thoughts: before,
+            kept: today - 40,
+            seen: 0,
+            resting: false,
+        };
+        let lib = app.lib.as_mut().unwrap();
+        lib.update(id, Change::Passages(vec![passage])).unwrap();
+        app.note = Note::new(lib, id, 12);
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
+        let shown = app.note.as_ref().unwrap().thoughts.clone();
+        let command = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        run(&mut app, vec![key(Key::Z, command)]);
+        assert_eq!(app.note.as_ref().unwrap().thoughts, shown);
+        for event in keys {
+            run(&mut app, vec![event]);
+            run(&mut app, vec![]);
+        }
+        run(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.note.is_none());
+        let book = &app.lib.as_ref().unwrap().books[0];
+        assert_eq!(book.passages[0].thoughts, after);
+    }
+    let passage = Passage {
+        start: 12,
+        stop: 24,
+        words: "First & last".into(),
+        thoughts: vec![],
+        kept: today - 40,
+        seen: 0,
+        resting: false,
+    };
+    let lib = app.lib.as_mut().unwrap();
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    app.note = Note::new(lib, id, 12);
+    let shown = run(&mut app, vec![]);
+    assert!(shown.iter().any(|t| t == "What do you think now?"));
+    assert!(!shown.iter().any(|t| t == "Today"));
+    app.day = (today + 1, Some(Instant::now()));
+    run(&mut app, vec![]);
+    assert_eq!(app.note.as_ref().unwrap().thoughts, [day(today + 1, "")]);
+    run(&mut app, vec![typed("Late")]);
+    app.day = (today + 2, Some(Instant::now()));
+    let shown = run(&mut app, vec![]);
+    assert!(shown.iter().any(|t| t == "Yesterday") && shown.iter().any(|t| t == "Today"));
+    run(&mut app, vec![typed(" evening")]);
+    assert_eq!(
+        app.note.as_ref().unwrap().thoughts,
+        [day(today + 1, "Late evening"), day(today + 2, "")]
+    );
+    run(&mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+    let book = &app.lib.as_ref().unwrap().books[0];
+    assert_eq!(book.passages[0].thoughts, [day(today + 1, "Late evening")]);
+}
+
+#[test]
+fn thought_card_stays_beside_its_passage() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let line = |n: usize| {
+        format!("Garden {n:02} grows slowly beside the wall and the well where nobody hurries.")
+    };
+    let body: String = (0..60).map(|n| format!("<p>{}</p>", line(n))).collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let long = line(0).chars().count() + 1;
+    for (from, to, skip, side) in [
+        (1, 1, 0, "below"),
+        (6, 6, 0, "below"),
+        (3, 3, 70, "below"),
+        (10, 10, 0, "above"),
+        (0, 40, 0, "inside"),
+        (1, 1, 0, "full"),
+    ] {
+        let start = 12 + from * long + skip;
+        let passage = Passage {
+            start,
+            stop: 12 + to * long + long - 1,
+            words: line(from),
+            thoughts: if side == "full" {
+                (100..112)
+                    .map(|n| (n, format!("Old {n} {}", line(0))))
+                    .collect()
+            } else {
+                vec![]
+            },
+            kept: 0,
+            seen: 0,
+            resting: false,
+        };
+        let lib = app.lib.as_mut().unwrap();
+        lib.update(id, Change::Passages(vec![passage])).unwrap();
+        app.reader = Some(Reader::open(lib, id).unwrap());
+        app.note = None;
+        let mut screen = Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.));
+        let mut spot = None;
+        let mut run = |app: &mut App, screen: Rect, events: Vec<Event>| {
+            std::thread::sleep(Duration::from_millis(4));
+            app.reader.as_mut().unwrap().spot = spot;
+            let input = RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
+            spot = None;
+            let words = app.note.as_ref().map(|n| n.thoughts[0].1.as_str());
+            let mut hidden = false;
+            let mut seen = f32::MIN;
+            let mut old = f32::MAX;
+            for shape in &shapes {
+                let Shape::Text(t) = &shape.shape else {
+                    continue;
+                };
+                if let Some(n) = t.galley.text().strip_prefix("Garden ")
+                    && let Ok(n) = n[..2].parse::<usize>()
+                    && (from..=to).contains(&n)
+                {
+                    let mut area = Rect::from_min_size(t.pos, t.galley.size());
+                    if skip > 0 {
+                        let at = t.galley.pos_from_cursor(text::CCursor::new(skip));
+                        area.min.x = t.pos.x + at.left();
+                    }
+                    spot = Some(spot.map_or(area, |s: Rect| s.union(area)));
+                }
+                if words.is_some_and(|w| w.len() > 9 && w == t.galley.text()) {
+                    let end = t.pos.y + t.galley.size().y;
+                    seen = seen.max(end.min(shape.clip_rect.bottom()));
+                    hidden = seen < end - 0.5;
+                }
+                if t.galley.text().starts_with("Old 111") {
+                    old = t.pos.y;
+                }
+            }
+            let card = shapes.iter().find_map(|s| match &s.shape {
+                Shape::Vec(list) => list.iter().find_map(|s| match s {
+                    Shape::Rect(r) if r.corner_radius == 14.into() && r.stroke.width == 1. => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            });
+            let caret = shapes.iter().any(|s| match &s.shape {
+                Shape::LineSegment { points, .. } => {
+                    points[0].x == points[1].x
+                        && s.clip_rect.width() < 400.
+                        && s.clip_rect.contains(points[0].lerp(points[1], 0.5))
+                }
+                _ => false,
+            });
+            let place = app.reader.as_ref().unwrap().spot;
+            (card, place, caret, hidden, seen, old)
+        };
+        for _ in 0..3 {
+            run(&mut app, screen, vec![]);
+        }
+        app.reader.as_mut().unwrap().think = Some(start);
+        for _ in 0..4 {
+            run(&mut app, screen, vec![]);
+        }
+        let (first, place, caret, .., old) = run(&mut app, screen, vec![]);
+        let first = first.unwrap();
+        if side == "full" {
+            let mut faded = caret;
+            for _ in 0..24 {
+                faded |= run(&mut app, screen, vec![]).2;
+            }
+            assert!((first.height() - 480.).abs() < 0.1, "{first}");
+            assert!(faded, "{first} {old}");
+            assert!((first.top()..first.bottom() - 60.).contains(&old), "{old}");
+            let back = Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            };
+            for _ in 0..9 {
+                run(&mut app, screen, vec![back.clone()]);
+                run(&mut app, screen, vec![]);
+            }
+            for _ in 0..24 {
+                run(&mut app, screen, vec![]);
+            }
+            run(&mut app, screen, vec![Event::Text("!".into())]);
+            let (_, _, caret, .., old) = run(&mut app, screen, vec![]);
+            assert!(caret && old > first.bottom(), "{old}");
+            assert!(app.note.as_ref().unwrap().thoughts[3].1.ends_with('!'));
+            continue;
+        }
+        let mut last = first;
+        let words = Event::Paste("one quiet line after another ".into());
+        let flood = Event::Paste("slow ".repeat(900));
+        let clear = [
+            Event::Key {
+                key: Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                },
+            },
+            Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        for step in 0..70 {
+            let events = match step {
+                0..8 => vec![words.clone()],
+                8 => vec![flood.clone()],
+                60 => clear.to_vec(),
+                _ => vec![],
+            };
+            let (card, spot, caret, hidden, seen, _) = run(&mut app, screen, events);
+            let (card, spot) = (card.unwrap(), spot.unwrap());
+            assert!(!hidden || card.height() > 230., "{side} {step} {card}");
+            assert!(seen < card.bottom() - 50., "{side} {step} {card} {seen}");
+            assert!((card.width() - 360.).abs() < 0.1);
+            assert!(
+                card.top() >= 55. && card.bottom() <= 773.,
+                "{side} {step} {card}"
+            );
+            assert!(card.left() >= 16. && card.right() <= 1164., "{side} {card}");
+            assert!(card.height() <= 480.5, "{side} {step} {card}");
+            let left = spot.left().min(804.);
+            assert!((card.left() - left).abs() < 1., "{side} {card} {spot}");
+            assert_eq!(left == 804., skip > 0, "{spot}");
+            match side {
+                "below" => {
+                    assert!(
+                        (card.top() - spot.bottom() - 12.).abs() < 1.5,
+                        "{step} {card}"
+                    );
+                    assert_eq!(card.top(), first.top(), "{step}");
+                }
+                "above" => {
+                    assert!(
+                        (spot.top() - card.bottom() - 12.).abs() < 1.5,
+                        "{step} {card}"
+                    );
+                    assert!(
+                        (card.bottom() - first.bottom()).abs() < 1.1,
+                        "{step} {card}"
+                    );
+                }
+                _ => {}
+            }
+            if step == 7 {
+                assert!(card.height() > first.height() + 100., "{side} {card}");
+            }
+            if step == 36 {
+                assert!(card.height() > 220. && caret, "{side} {card} {caret}");
+            }
+            if step == 65 {
+                assert!((card.height() - first.height()).abs() < 1., "{side} {card}");
+            }
+            last = card;
+        }
+        assert_eq!(place.is_some(), side.len() > 1);
+        if side == "above" {
+            screen.max.y = 1500.;
+            for _ in 0..4 {
+                run(&mut app, screen, vec![]);
+            }
+            let (card, spot, ..) = run(&mut app, screen, vec![]);
+            let gap = card.unwrap().top() - spot.unwrap().bottom();
+            assert!((gap - 12.).abs() < 1.5, "{last} {gap}");
+            screen.max = pos2(420., 420.);
+            for _ in 0..4 {
+                run(&mut app, screen, vec![]);
+            }
+            let card = run(&mut app, screen, vec![]).0.unwrap();
+            assert!(card.left() >= 16. && card.right() <= 404. && card.bottom() <= 393.);
+            assert!(card.top() >= 55., "{card}");
+        }
+    }
+}
+
+#[test]
+fn page_rests_under_a_thought_and_wakes_after_it() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let line = |n: usize| format!("Garden {n:02} grows slowly beside the wall and the well.");
+    let body: String = (0..60).map(|n| format!("<p>{}</p>", line(n))).collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let long = line(0).chars().count() + 1;
+    let start = 12 + long;
+    let passage = Passage {
+        start,
+        stop: start + long - 1,
+        words: line(1),
+        thoughts: vec![],
+        kept: 0,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let reader = Reader::open(&mut lib, id).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.reader = Some(reader);
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        std::thread::sleep(Duration::from_millis(4));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        let place = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text().starts_with("Garden 09") => {
+                Some(t.pos + vec2(20., t.galley.size().y / 2.))
+            }
+            _ => None,
+        });
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        (place, copied)
+    };
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let wheel = || Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., -1.),
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..3 {
+        run(&mut app, vec![]);
+    }
+    let far = run(&mut app, vec![]).0.unwrap();
+    app.reader.as_mut().unwrap().think = Some(start);
+    for _ in 0..4 {
+        run(&mut app, vec![]);
+    }
+    assert!(app.note.is_some());
+    assert_eq!(app.reader.as_ref().unwrap().noted, Some(start));
+    run(&mut app, vec![Event::PointerMoved(far)]);
+    if app.note.as_ref().unwrap().opened.elapsed() < Duration::from_millis(200) {
+        run(&mut app, vec![wheel()]);
+    }
+    for event in [
+        key(Key::PageDown),
+        key(Key::ArrowDown),
+        key(Key::ArrowRight),
+        key(Key::End),
+        key(Key::Space),
+        Event::Zoom(1.4),
+        Event::Copy,
+    ] {
+        assert_eq!(run(&mut app, vec![event]).1, None);
+    }
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(500) {
+        assert_eq!(run(&mut app, vec![]).0, Some(far));
+    }
+    let reader = app.reader.as_ref().unwrap();
+    assert!(reader.dictionary.word.is_empty() && app.note.is_some());
+    assert_eq!(app.look.zoom, Appearance::default().zoom);
+    run(&mut app, vec![press(far, true)]);
+    assert!(app.note.is_none() && app.reader.as_ref().unwrap().noted.is_none());
+    run(&mut app, vec![press(far, false)]);
+    assert_eq!(run(&mut app, vec![Event::Copy]), (Some(far), None));
+    assert!(app.note.is_none());
+    for pressed in [true, false] {
+        run(&mut app, vec![press(far, pressed)]);
+    }
+    assert_eq!(run(&mut app, vec![Event::Copy]).1.unwrap(), "Garden");
+    app.reader.as_mut().unwrap().think = Some(start);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(400) {
+        run(&mut app, vec![]);
+    }
+    assert!(app.note.is_some());
+    run(&mut app, vec![wheel()]);
+    assert!(app.note.is_none());
+    assert_eq!(run(&mut app, vec![]).0, Some(far));
+    run(&mut app, vec![wheel()]);
+    let began = Instant::now();
+    let mut moved = far;
+    while began.elapsed() < Duration::from_secs(1) {
+        moved = run(&mut app, vec![]).0.unwrap_or(moved);
+    }
+    assert!(moved.y < far.y - 20., "{moved}");
+    app.reader.as_mut().unwrap().think = Some(start);
+    for _ in 0..4 {
+        run(&mut app, vec![]);
+    }
+    run(&mut app, vec![key(Key::Escape)]);
+    assert!(app.note.is_none() && app.reader.is_some());
+    run(&mut app, vec![key(Key::PageDown)]);
+    for _ in 0..60 {
+        run(&mut app, vec![]);
+    }
+    let after = run(&mut app, vec![]).0;
+    assert!(after.is_none_or(|p| p.y < moved.y - 100.), "{after:?}");
+    for _ in 0..30 {
+        run(&mut app, vec![]);
+    }
+    for pressed in [true, false] {
+        run(
+            &mut app,
+            vec![Event::PointerMoved(far), press(far, pressed)],
+        );
+    }
+    let began = Instant::now();
+    app.reader.as_mut().unwrap().think = Some(start);
+    run(&mut app, vec![]);
+    for pressed in [true, false] {
+        run(&mut app, vec![press(far, pressed)]);
+    }
+    assert!(app.note.is_some() || began.elapsed() > Duration::from_millis(350));
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(450) {
+        run(&mut app, vec![]);
+    }
+    run(&mut app, vec![press(far, true)]);
+    assert!(app.note.is_none());
+    run(&mut app, vec![press(far, false)]);
+    app.reader.as_mut().unwrap().think = Some(start);
+    for _ in 0..4 {
+        run(&mut app, vec![]);
+    }
+    assert!(app.note.is_some());
+    let lib = app.lib.as_mut().unwrap();
+    lib.update(id, Change::Passages(vec![])).unwrap();
+    run(&mut app, vec![]);
+    assert!(app.note.is_none() && app.error.is_empty());
+}
+
+#[test]
+fn dialogs_take_the_keyboard_and_give_a_thought_back() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let mut frame = eframe::Frame::_new_kittest();
+    for reading in [true, false] {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        fs::write(&path, STORY).unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let id = lib.import(&path).unwrap();
+        let passage = Passage {
+            start: 12,
+            stop: 24,
+            words: "First & last".into(),
+            thoughts: vec![(9000, "Old".into())],
+            kept: 9000,
+            seen: 0,
+            resting: false,
+        };
+        lib.update(id, Change::Passages(vec![passage])).unwrap();
+        let meta = lib.books[0].dir.join("metadata.db");
+        let away = meta.with_extension("away");
+        let reader = Reader::open(&mut lib, id).unwrap();
+        let mut app = App::new(
+            home.path().into(),
+            Some(lib),
+            Appearance::default(),
+            Dialog::None,
+            String::new(),
+        );
+        app.launch = Entrance::DURATION;
+        app.updates = Some(UpdateCheck {
+            available: None,
+            failed: None,
+        });
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in [
+            "Display",
+            "Inter",
+            "Strong",
+            "SemiBold",
+            "Medium",
+            "Icons",
+            "Regular",
+            "Bold",
+            "Italic",
+            "BoldItalic",
+        ] {
+            let family = fonts.families[&FontFamily::Proportional].clone();
+            fonts.families.insert(FontFamily::Name(name.into()), family);
+        }
+        ctx.set_fonts(fonts);
+        let mut run = |app: &mut App, close: bool, events: Vec<Event>| {
+            std::thread::sleep(Duration::from_millis(4));
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            if close {
+                let port = input.viewports.entry(ViewportId::ROOT).or_default();
+                port.events.push(ViewportEvent::Close);
+            }
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            let texts: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let commands = out.viewport_output[&ViewportId::ROOT].commands.clone();
+            (texts, commands)
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let typed = |text: &str| vec![Event::Text(text.into())];
+        run(&mut app, false, vec![]);
+        if reading {
+            app.reader = Some(reader);
+            run(&mut app, false, vec![]);
+            app.reader.as_mut().unwrap().think = Some(12);
+        } else {
+            app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+        }
+        for _ in 0..4 {
+            run(&mut app, false, vec![]);
+        }
+        run(&mut app, false, typed("One"));
+        fs::rename(&meta, &away).unwrap();
+        for way in ["pause", "leave", "close", "visit"] {
+            if way == "visit" {
+                if reading {
+                    continue;
+                }
+                let texts = run(&mut app, false, vec![]).0;
+                let at = texts.iter().find(|t| t.0 == "Open in Book").unwrap().1;
+                run(&mut app, false, vec![Event::PointerMoved(at)]);
+                run(&mut app, false, vec![press(at, true)]);
+                run(&mut app, false, vec![press(at, false)]);
+            }
+            let note = app.note.as_mut().unwrap();
+            assert_eq!(note.thoughts.last().unwrap().1, "One", "{way}");
+            if way == "pause" {
+                note.typed = Instant::now().checked_sub(Duration::from_secs(1));
+            }
+            let events = if way == "leave" {
+                vec![key(Key::Escape)]
+            } else {
+                vec![]
+            };
+            let commands = if way == "visit" {
+                vec![]
+            } else {
+                run(&mut app, way == "close", events).1
+            };
+            assert_eq!(
+                commands.contains(&ViewportCommand::CancelClose),
+                way == "close"
+            );
+            assert!(!app.error.is_empty() && matches!(app.dialog, Dialog::Leave(_)));
+            for event in ["lost", "words"] {
+                run(&mut app, false, typed(event));
+            }
+            let texts = run(&mut app, false, vec![]).0;
+            assert!(texts.iter().any(|t| t.0 == "Couldn’t save your thought"));
+            let close = if way == "leave" {
+                Key::Enter
+            } else {
+                Key::Escape
+            };
+            run(&mut app, false, vec![key(close)]);
+            assert!(app.error.is_empty() && matches!(app.dialog, Dialog::None));
+            for _ in 0..3 {
+                run(&mut app, false, vec![]);
+            }
+            assert_eq!(app.note.as_ref().unwrap().thoughts[1].1, "One", "{way}");
+            assert_eq!(app.reader.is_some(), reading);
+        }
+        fs::rename(&away, &meta).unwrap();
+        run(&mut app, false, typed(" more"));
+        assert_eq!(app.note.as_ref().unwrap().thoughts[1].1, "One more");
+        if !reading {
+            run(&mut app, false, vec![key(Key::Escape)]);
+            assert!(app.note.is_none() && app.error.is_empty());
+            let book = &app.lib.as_ref().unwrap().books[0];
+            assert_eq!(book.passages[0].thoughts[1].1, "One more");
+            continue;
+        }
+        for agree in ["Cancel", "Remove"] {
+            for label in ["Remove Passage…", agree] {
+                let texts = run(&mut app, false, vec![]).0;
+                let at = texts.iter().find(|t| t.0 == label).unwrap().1;
+                run(&mut app, false, vec![Event::PointerMoved(at)]);
+                for pressed in [true, false] {
+                    run(&mut app, false, vec![press(at, pressed)]);
+                }
+                if label == "Remove Passage…" {
+                    assert!(matches!(app.dialog, Dialog::Remove(_, 12)));
+                    let began = Instant::now();
+                    while began.elapsed() < Duration::from_millis(560) {
+                        run(&mut app, false, typed("lost"));
+                    }
+                    assert_eq!(app.note.as_ref().unwrap().thoughts[1].1, "One more");
+                }
+            }
+            for _ in 0..3 {
+                run(&mut app, false, vec![]);
+            }
+            assert!(matches!(app.dialog, Dialog::None));
+            assert_eq!(app.note.is_some(), agree == "Cancel");
+            if agree == "Cancel" {
+                run(&mut app, false, typed("!"));
+                let note = app.note.as_mut().unwrap();
+                assert_eq!(note.thoughts[1].1, "One more!");
+                note.thoughts[1].1 = "One more".into();
+            }
+        }
+        assert!(app.reader.as_ref().unwrap().noted.is_none());
+        let lib = app.lib.as_ref().unwrap();
+        assert!(lib.books[0].passages.is_empty());
+        for db in [lib.folder.join("library.db"), meta] {
+            let db = Connection::open(db).unwrap();
+            let count: i64 = db
+                .query_row("SELECT count(*) FROM passages", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        run(&mut app, false, vec![key(Key::Escape)]);
+        assert!(app.reader.is_none());
+    }
+}
+
+#[test]
+fn reflection_page_rests_returns_and_opens_the_passage() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let line = |n: usize| format!("Garden {n:02} grows slowly beside the wall and the well.");
+    let body: String = (0..90).map(|n| format!("<p>{}</p>", line(n))).collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let late = "SELECT strftime('%H%M%S','now','localtime')>='235950'";
+    if lib.db.query_row(late, [], |r| r.get(0)).unwrap() {
+        std::thread::sleep(Duration::from_secs(12));
+    }
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let long = line(0).chars().count() + 1;
+    let start = 12 + 60 * long;
+    let passage = Passage {
+        start,
+        stop: start + long - 1,
+        words: line(60),
+        thoughts: vec![(today - 1, "Old".into())],
+        kept: today - 1,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage.clone()]))
+        .unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        std::thread::sleep(Duration::from_millis(4));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    run(&mut app, vec![]);
+    app.note = Note::new(app.lib.as_ref().unwrap(), id, start);
+    for _ in 0..3 {
+        run(&mut app, vec![]);
+    }
+    let texts = run(&mut app, vec![Event::Text("New".into())]);
+    for expected in [
+        &line(60),
+        "Quiet Garden  ·  Анна Рид",
+        "Kept yesterday",
+        "Yesterday",
+        "Old",
+        "Today",
+        "New",
+    ] {
+        assert!(texts.iter().any(|t| t.0 == expected), "{expected}");
+    }
+    for (label, resting) in [("Let It Rest", true), ("Let It Return", false)] {
+        let quiet = "Resting. It stays in your Notebook.";
+        let texts = run(&mut app, vec![]);
+        assert_eq!(texts.iter().any(|t| t.0 == quiet), !resting, "{label}");
+        let at = texts.iter().find(|t| t.0 == label).unwrap().1;
+        run(&mut app, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            run(&mut app, vec![press(at, pressed)]);
+        }
+        let texts = run(&mut app, vec![]);
+        assert_eq!(texts.iter().any(|t| t.0 == quiet), resting, "{label}");
+        assert!(!texts.iter().any(|t| t.0 == label));
+        let lib = app.lib.as_ref().unwrap();
+        let kept = &lib.books[0].passages[0];
+        assert_eq!(kept.resting, resting);
+        assert_eq!(kept.thoughts[1], (today, "New".to_owned()));
+        let stored: bool = lib
+            .db
+            .query_row("SELECT resting FROM passages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, resting);
+        for _ in 0..25 {
+            run(&mut app, vec![]);
+        }
+        assert!(app.note.is_some());
+    }
+    run(&mut app, vec![Event::Text("er".into())]);
+    let texts = run(&mut app, vec![]);
+    let at = texts.iter().find(|t| t.0 == "Open in Book").unwrap().1;
+    app.note = None;
+    for _ in 0..25 {
+        run(&mut app, vec![]);
+    }
+    let away = pos2(at.x, 790.);
+    run(&mut app, vec![Event::PointerMoved(away)]);
+    run(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
+    app.reader = None;
+    app.fade.clear();
+    app.note = Note::new(app.lib.as_ref().unwrap(), id, start);
+    app.note.as_mut().unwrap().thoughts[1].1 = "Newer".into();
+    run(
+        &mut app,
+        vec![Event::PointerMoved(away), press(away, false)],
+    );
+    for pressed in [true, false, true, false] {
+        run(&mut app, vec![Event::PointerMoved(at), press(at, pressed)]);
+        if pressed {
+            assert!(app.reader.is_none());
+        } else if app.reader.is_some() {
+            break;
+        }
+    }
+    let texts = run(&mut app, vec![]);
+    let reader = app.reader.as_ref().unwrap();
+    assert!(reader.id == id && app.note.is_none());
+    let place = texts.iter().find(|t| t.0 == line(60)).unwrap().1;
+    assert!(place.y > 48. && place.y < 760., "{place}");
+    let kept = &app.lib.as_ref().unwrap().books[0].passages[0];
+    assert_eq!(kept.thoughts[1].1, "Newer");
+    app.reader = None;
+    for delete in [false, true] {
+        app.note = Note::new(app.lib.as_ref().unwrap(), id, start);
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
+        assert!(app.note.is_some());
+        let lib = app.lib.as_mut().unwrap();
+        if delete {
+            lib.remove(id).unwrap();
+        } else {
+            lib.update(id, Change::Passages(vec![])).unwrap();
+        }
+        let texts = run(&mut app, vec![]);
+        assert!(app.note.is_none() && !texts.iter().any(|t| t.0 == line(60)));
+        assert!(app.error.is_empty(), "{}", app.error);
+        if !delete {
+            let lib = app.lib.as_mut().unwrap();
+            assert!(lib.books[0].passages.is_empty());
+            lib.update(id, Change::Passages(vec![passage.clone()]))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn second_click_of_a_pair_never_presses_the_reflection_page() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let passage = Passage {
+        start: 12,
+        stop: 24,
+        words: "First & last".into(),
+        thoughts: vec![],
+        kept: 9000,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for (label, reading) in [
+        ("Open in Book", false),
+        ("Let It Rest", false),
+        ("Done", true),
+        ("Remove Passage", true),
+    ] {
+        let lib = app.lib.as_mut().unwrap();
+        app.reader = reading.then(|| Reader::open(lib, id).unwrap());
+        run(&mut app, vec![]);
+        app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
+        let texts = run(&mut app, vec![]);
+        let at = texts.iter().find(|t| t.0 == label).unwrap().1;
+        assert!(!reading || (720. ..736.).contains(&at.y), "{at}");
+        for click in 0..3 {
+            if click != 1 {
+                for _ in 0..40 {
+                    run(&mut app, vec![]);
+                }
+            }
+            for pressed in [true, false] {
+                let press = Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                run(&mut app, vec![Event::PointerMoved(at), press]);
+                if click == 0 && pressed {
+                    app.note = None;
+                }
+            }
+            if click == 0 {
+                if !reading {
+                    app.reader = None;
+                }
+                app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+                run(&mut app, vec![]);
+                run(&mut app, vec![]);
+            }
+            let kept = app.lib.as_ref().unwrap().books[0].passages.first();
+            let done = match label {
+                "Open in Book" => app.reader.is_some(),
+                "Let It Rest" => kept.unwrap().resting,
+                "Done" => app.note.is_none(),
+                _ => kept.is_none(),
+            };
+            assert_eq!(done, click == 2, "{label} {click}");
+        }
+        app.reader = None;
+        app.note = None;
+    }
+}
+
+#[test]
+fn escape_closes_the_menu_then_the_thought() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let passage = Passage {
+        start: 12,
+        stop: 24,
+        words: "First & last".into(),
+        thoughts: vec![(9000, "Old words".into())],
+        kept: 9000,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, full: bool, events: Vec<Event>| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let port = input.viewports.entry(ViewportId::ROOT).or_default();
+        port.fullscreen = Some(full);
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        let old = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Old words" => Some(t.pos + t.galley.size() / 2.),
+            _ => None,
+        });
+        let commands = &out.viewport_output[&ViewportId::ROOT].commands;
+        (old, commands.contains(&ViewportCommand::Fullscreen(false)))
+    };
+    let escape = || Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for (reading, full) in [(true, false), (true, true), (false, false), (false, true)] {
+        let lib = app.lib.as_mut().unwrap();
+        app.reader = reading.then(|| Reader::open(lib, id).unwrap());
+        run(&mut app, full, vec![]);
+        if reading {
+            app.reader.as_mut().unwrap().think = Some(12);
+        } else {
+            app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+        }
+        for _ in 0..4 {
+            run(&mut app, full, vec![]);
+        }
+        let at = run(&mut app, full, vec![]).0.unwrap();
+        run(&mut app, full, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            let press = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(&mut app, full, vec![press]);
+        }
+        for _ in 0..3 {
+            run(&mut app, full, vec![]);
+        }
+        assert!(Popup::is_any_open(&ctx), "{reading} {full}");
+        assert!(!run(&mut app, full, vec![escape()]).1);
+        run(&mut app, full, vec![]);
+        assert!(!Popup::is_any_open(&ctx) && app.note.is_some());
+        let far = pos2(900., 700.);
+        for (pos, button) in [
+            (at, PointerButton::Secondary),
+            (far, PointerButton::Primary),
+        ] {
+            run(&mut app, full, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let press = Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                run(&mut app, full, vec![press]);
+            }
+            for _ in 0..3 {
+                run(&mut app, full, vec![]);
+            }
+            assert_eq!(Popup::is_any_open(&ctx), pos == at);
+            assert!(app.note.is_some(), "{reading} {full}");
+        }
+        run(&mut app, full, vec![Event::Text("!".into())]);
+        assert!(app.note.as_ref().unwrap().thoughts[0].1.contains('!'));
+        let left = run(&mut app, full, vec![escape()]).1;
+        if full && !reading {
+            assert!(left && app.note.is_some());
+            run(&mut app, false, vec![escape()]);
+        } else {
+            assert!(!left);
+        }
+        assert!(app.note.is_none() && app.reader.is_some() == reading);
+        if reading {
+            run(&mut app, full, vec![]);
+            assert_eq!(run(&mut app, full, vec![escape()]).1, full);
+            assert_eq!(app.reader.is_some(), full);
+        }
+        app.reader = None;
+        let lib = app.lib.as_mut().unwrap();
+        let mut list = lib.books[0].passages.clone();
+        assert!(list[0].thoughts[0].1.contains('!'));
+        list[0].thoughts[0].1 = "Old words".into();
+        lib.update(id, Change::Passages(list)).unwrap();
+        run(&mut app, false, vec![]);
+    }
+}
+
+#[test]
+fn thought_field_menu_undo_and_shortcut_letter() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let late = "SELECT strftime('%H%M%S','now','localtime')>='235950'";
+    if lib.db.query_row(late, [], |r| r.get(0)).unwrap() {
+        std::thread::sleep(Duration::from_secs(12));
+    }
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.;
+    let mut run = |app: &mut App, wait: f64, events: Vec<Event>| {
+        time += wait + 0.02;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
+                _ => None,
+            })
+            .collect();
+        let mut copied = String::new();
+        for command in out.platform_output.commands {
+            if let OutputCommand::CopyText(text) = command {
+                copied = text;
+            }
+        }
+        let wants = out.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::RequestPaste);
+        (texts, copied, wants)
+    };
+    let command = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let key = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let press = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for reading in [true, false] {
+        for label in ["Cut", "Copy", "Paste", "Select All"] {
+            let passage = Passage {
+                start: 12,
+                stop: 24,
+                words: "First & last".into(),
+                thoughts: vec![(9000, "Old words".into()), (today, "New".into())],
+                kept: 9000,
+                seen: 0,
+                resting: false,
+            };
+            let lib = app.lib.as_mut().unwrap();
+            lib.update(id, Change::Passages(vec![passage])).unwrap();
+            app.reader = reading.then(|| Reader::open(lib, id).unwrap());
+            run(&mut app, 0., vec![]);
+            if reading {
+                app.reader.as_mut().unwrap().think = Some(12);
+            } else {
+                app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+            }
+            for _ in 0..4 {
+                run(&mut app, 0., vec![]);
+            }
+            run(&mut app, 0., vec![key(Key::Tab, Modifiers::SHIFT)]);
+            run(&mut app, 0., vec![]);
+            if label != "Select All" {
+                run(&mut app, 0., vec![key(Key::A, command)]);
+            }
+            let texts = run(&mut app, 0., vec![]).0;
+            let at = texts.iter().find(|t| t.0 == "Old words").unwrap().1;
+            run(&mut app, 1., vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                run(
+                    &mut app,
+                    0.,
+                    vec![press(at, PointerButton::Secondary, pressed)],
+                );
+            }
+            run(&mut app, 0., vec![]);
+            let texts = run(&mut app, 0., vec![]).0;
+            let at = texts.iter().find(|t| t.0 == label).unwrap().1;
+            run(&mut app, 1., vec![Event::PointerMoved(at)]);
+            run(&mut app, 0., vec![press(at, PointerButton::Primary, true)]);
+            let release = press(at, PointerButton::Primary, false);
+            let (_, copied, wants) = run(&mut app, 0., vec![release]);
+            let expected = if ["Cut", "Copy"].contains(&label) {
+                "Old words"
+            } else {
+                ""
+            };
+            assert_eq!(copied, expected, "{label}");
+            assert_eq!(wants, label == "Paste");
+            run(&mut app, 0., vec![]);
+            if label == "Paste" {
+                run(&mut app, 0., vec![Event::Paste("Pasted".into())]);
+            }
+            run(&mut app, 0., vec![Event::Text("+".into())]);
+            let thoughts = &app.note.as_ref().unwrap().thoughts;
+            let expected = if label == "Paste" { "Pasted+" } else { "+" };
+            assert_eq!(thoughts[0].1, expected, "{label} {reading}");
+            assert_eq!(thoughts[1].1, "New");
+            assert!(app.note.as_ref().unwrap().typed.is_some());
+            run(&mut app, 1.5, vec![]);
+            run(&mut app, 0., vec![Event::Text("?".into())]);
+            run(&mut app, 1.5, vec![]);
+            run(&mut app, 0., vec![key(Key::Z, command)]);
+            assert_eq!(app.note.as_ref().unwrap().thoughts[0].1, expected);
+            run(&mut app, 0., vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(app.note.is_none(), "{label} {reading}");
+        }
+    }
+    let lib = app.lib.as_mut().unwrap();
+    let mut list = lib.books[0].passages.clone();
+    list[0].thoughts.clear();
+    lib.update(id, Change::Passages(list)).unwrap();
+    app.reader = Some(Reader::open(lib, id).unwrap());
+    run(&mut app, 0., vec![]);
+    let letter = |repeat| {
+        vec![
+            Event::Key {
+                key: Key::N,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text("n".into()),
+        ]
+    };
+    app.reader.as_mut().unwrap().think = Some(12);
+    run(&mut app, 0., letter(false));
+    for _ in 0..12 {
+        run(&mut app, 0., letter(true));
+    }
+    assert_eq!(app.note.as_ref().unwrap().thoughts[0].1, "");
+    let release = Event::Key {
+        key: Key::N,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    run(&mut app, 0., vec![release.clone()]);
+    run(&mut app, 0., letter(false));
+    run(&mut app, 0., vec![Event::Text("o".into())]);
+    run(&mut app, 0., letter(true));
+    assert_eq!(app.note.as_ref().unwrap().thoughts[0].1, "non");
+}
+
+#[test]
+fn reflection_page_scrolls_as_one_and_follows_the_caret() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Inter", "Strong", "SemiBold", "Medium", "Icons", "Regular",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, wait: u32, mut events: Vec<Event>| {
+        let began = Instant::now();
+        let mut still = 0;
+        for step in 0.. {
+            let past = Instant::now().checked_sub(Duration::from_millis(40));
+            if let Some(note) = &mut app.note {
+                note.at = past.unwrap_or(note.at);
+            }
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 600.))),
+                focused: true,
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            };
+            let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
+            assert!(began.elapsed() < Duration::from_secs(4));
+            if wait > 0 && (step < 4 || app.note.as_ref().unwrap().scroll.4) {
+                continue;
+            }
+            let mut texts = vec![];
+            let mut caret = None;
+            let mut sheet = Rect::NOTHING;
+            let mut thumb = Rect::NOTHING;
+            for shape in &shapes {
+                match &shape.shape {
+                    Shape::Text(t) => texts.push((
+                        t.galley.text().to_owned(),
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    Shape::LineSegment { points, stroke }
+                        if points[0].x == points[1].x
+                            && stroke.color == Color32::from_rgb(58, 47, 37) =>
+                    {
+                        caret = Some(points[0].lerp(points[1], 0.5));
+                    }
+                    Shape::Rect(r) if r.fill == Color32::from_rgb(255, 248, 236) => {
+                        sheet = r.rect;
+                    }
+                    Shape::Rect(r) if r.rect.width() == 6. && r.corner_radius == 3.into() => {
+                        thumb = r.rect;
+                    }
+                    _ => {}
+                }
+            }
+            still += 1;
+            if caret.is_none() && still < wait {
+                continue;
+            }
+            return (texts, caret, sheet, thumb);
+        }
+        unreachable!()
+    };
+    let key = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let view = |caret: Option<Pos2>| caret.is_some_and(|p| (110. ..590.).contains(&p.y));
+    let wheel = |y| Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., y),
+        modifiers: Modifiers::NONE,
+    };
+    for long in [true, false] {
+        let words = if long {
+            ["Slow words in a long passage. ".repeat(80).trim(); 2].join("\n")
+        } else {
+            "Slow words".to_owned()
+        };
+        let first = words.lines().next().unwrap().to_owned();
+        let passage = Passage {
+            start: 12,
+            stop: 24,
+            words,
+            thoughts: vec![(today - 9, "Old".into())],
+            kept: today - 9,
+            seen: 0,
+            resting: false,
+        };
+        let lib = app.lib.as_mut().unwrap();
+        lib.update(id, Change::Passages(vec![passage])).unwrap();
+        app.note = Note::new(lib, id, 12);
+        run(&mut app, 1, vec![]);
+        let (texts, _, sheet, _) = run(&mut app, 1, vec![]);
+        assert_eq!(app.note.as_ref().unwrap().scroll.0, 0.);
+        let quote = texts.iter().filter(|t| t.0 == first).collect::<Vec<_>>();
+        assert_eq!(quote.len(), 1 + usize::from(long));
+        assert!((108. ..140.).contains(&quote[0].1.top()), "{}", quote[0].1);
+        if !long {
+            let lines = vec![
+                Event::Text("One".into()),
+                key(Key::Enter, Modifiers::NONE),
+                Event::Text("Two".into()),
+                key(Key::Enter, Modifiers::NONE),
+                Event::Text("Three".into()),
+            ];
+            let (texts, _, grown, _) = run(&mut app, 0, lines);
+            assert!(grown.height() > sheet.height() + 20., "{sheet} {grown}");
+            let place = |name: &str| texts.iter().find(|t| t.0 == name).unwrap().1;
+            let gap = grown.bottom() - place("One\nTwo\nThree").bottom();
+            assert!((gap - 14.).abs() < 1., "{gap}");
+            assert!(place("Open in Book").top() > grown.bottom() + 20.);
+            continue;
+        }
+        assert!(quote[1].1.top() > quote[0].1.bottom() + 10.);
+        run(&mut app, 1, vec![key(Key::PageDown, Modifiers::NONE)]);
+        assert_eq!(app.note.as_ref().unwrap().scroll.0, 436.);
+        run(
+            &mut app,
+            1,
+            vec![Event::PointerMoved(pos2(300., 40.)), wheel(-1.)],
+        );
+        assert_eq!(app.note.as_ref().unwrap().scroll.0, 436.);
+        run(
+            &mut app,
+            1,
+            vec![Event::PointerMoved(pos2(300., 300.)), wheel(-1.)],
+        );
+        assert_eq!(app.note.as_ref().unwrap().scroll.0, 580.);
+        run(&mut app, 1, vec![key(Key::PageUp, Modifiers::NONE)]);
+        run(&mut app, 1, vec![wheel(3.)]);
+        assert_eq!(app.note.as_ref().unwrap().scroll.0, 0.);
+        let (texts, caret, sheet, thumb) = run(&mut app, 70, vec![Event::Text("New".into())]);
+        assert!(app.note.as_ref().unwrap().scroll.0 > 1000.);
+        assert!(view(caret) && sheet.bottom() < 600., "{caret:?} {sheet}");
+        assert!(texts.iter().any(|t| t.0 == "Old" && t.1.top() > 96.));
+        let (texts, caret, ..) = run(&mut app, 70, vec![key(Key::Tab, Modifiers::SHIFT)]);
+        let old = texts.iter().find(|t| t.0 == "Old").unwrap().1;
+        assert!(view(caret) && old.y_range().contains(caret.unwrap().y));
+        run(&mut app, 1, vec![key(Key::Tab, Modifiers::NONE)]);
+        for _ in 0..3 {
+            let lines = (0..12).map(|_| key(Key::Enter, Modifiers::NONE)).collect();
+            let (_, caret, ..) = run(&mut app, 70, lines);
+            assert!(view(caret), "{caret:?}");
+        }
+        let far = app.note.as_ref().unwrap().scroll.0;
+        let command = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let clear = vec![key(Key::A, command), key(Key::Delete, Modifiers::NONE)];
+        let (texts, caret, ..) = run(&mut app, 70, clear);
+        assert!(view(caret) && app.note.as_ref().unwrap().scroll.0 < far - 500.);
+        let open = texts.iter().find(|t| t.0 == "Open in Book").unwrap().1;
+        assert!(open.bottom() > 480. && open.bottom() < 600., "{open}");
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(thumb.left() == 748. && thumb.height() >= 44., "{thumb}");
+        let (.., thumb) = run(&mut app, 1, vec![]);
+        let grip = thumb.center();
+        run(&mut app, 1, vec![Event::PointerMoved(grip)]);
+        run(&mut app, 0, vec![press(grip, true)]);
+        run(&mut app, 1, vec![Event::PointerMoved(grip - vec2(0., 60.))]);
+        let (.., thumb) = run(&mut app, 1, vec![Event::PointerMoved(pos2(500., 0.))]);
+        assert_eq!(app.note.as_ref().unwrap().scroll.0, 0.);
+        assert!((thumb.top() - 99.).abs() < 0.1, "{thumb}");
+        run(&mut app, 0, vec![press(pos2(500., 0.), false)]);
+        let track = pos2(751., 560.);
+        run(&mut app, 1, vec![Event::PointerMoved(track)]);
+        for pressed in [true, false] {
+            run(&mut app, 0, vec![press(track, pressed)]);
+        }
+        run(&mut app, 1, vec![]);
+        assert_eq!(app.note.as_ref().unwrap().scroll.0, 504.);
+        let (_, caret, ..) = run(&mut app, 70, vec![Event::Text("Again".into())]);
+        assert!(view(caret), "{caret:?}");
+        let note = app.note.as_ref().unwrap();
+        assert_eq!(note.thoughts.last().unwrap().1, "Again");
+    }
+}
+
+#[test]
+fn kept_passages_are_trimmed_saved_and_restored() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(
+        &path,
+        STORY.replace(
+            "<p>First &amp; <emphasis>last</emphasis>.</p>",
+            "<p>Every garden keeps\u{a0}time.</p><empty-line/><p>Slow roots, patient rain.</p><p>Last line here.</p>",
+        ),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.db
+        .execute(
+            "UPDATE books SET content=replace(content,'garden','gar'||char(173)||'den')",
+            [],
+        )
+        .unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        time.set(time.get() + 0.01);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let find = |out: &FullOutput, words: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let text = t.galley.text();
+                    let start = text[..text.find(words)?].chars().count();
+                    let row = &t.galley.rows[0];
+                    let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                    Some(
+                        [start, start + words.chars().count()]
+                            .map(|n| left + vec2(row.x_offset(n), 0.)),
+                    )
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{words}"))
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    let drag = |reader: &mut Reader, lib: &mut Library, from: Pos2, to: Pos2| {
+        time.set(time.get() + 1.);
+        frame(reader, lib, vec![Event::PointerMoved(from)]);
+        frame(reader, lib, vec![button(from, true)]);
+        frame(reader, lib, vec![Event::PointerMoved(to)]);
+        frame(reader, lib, vec![button(to, false)]);
+        frame(reader, lib, vec![])
+    };
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let page = frame(&mut reader, &mut lib, vec![]);
+    let [_, from] = find(&page, "Every");
+    let [to, _] = find(&page, "rain");
+    let shown = drag(&mut reader, &mut lib, from, to);
+    find(&shown, "Add Thought");
+    frame(&mut reader, &mut lib, key(Key::H, Modifiers::NONE));
+    assert_eq!(reader.think, None);
+    let first = lib.books[0].passages.clone();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].start, "Chapter One\nEvery ".chars().count());
+    assert_eq!(first[0].words, "garden keeps time.\nSlow roots, patient");
+    assert_eq!((first[0].kept, first[0].seen), (today, 0));
+    assert!(first[0].thoughts.is_empty() && !first[0].resting);
+    let page = frame(&mut reader, &mut lib, vec![]);
+    assert!(reader.bar.is_none());
+    let version = lib.version;
+    let [_, from] = find(&page, "patient");
+    let [to, _] = find(&page, "rain");
+    drag(&mut reader, &mut lib, from, to);
+    assert!(reader.bar.is_none());
+    for name in [Key::H, Key::N] {
+        frame(&mut reader, &mut lib, key(name, Modifiers::NONE));
+    }
+    assert_eq!((lib.version, reader.think), (version, None));
+    let [from, to] = find(&page, "line here");
+    let shown = drag(&mut reader, &mut lib, from, to);
+    for modifiers in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::ALT] {
+        frame(&mut reader, &mut lib, key(Key::H, modifiers));
+    }
+    assert_eq!(lib.version, version);
+    let [left, right] = find(&shown, "Keep");
+    for pressed in [true, false] {
+        let press = button(left.lerp(right, 0.5), pressed);
+        frame(&mut reader, &mut lib, vec![press]);
+    }
+    let kept = lib.books[0].passages.clone();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0], first[0]);
+    assert_eq!(kept[1].words, "line here");
+    let [from, to] = find(&page, "Chapter");
+    let shown = drag(&mut reader, &mut lib, from, to);
+    let [left, right] = find(&shown, "Add Thought");
+    for pressed in [true, false] {
+        let press = button(left.lerp(right, 0.5), pressed);
+        frame(&mut reader, &mut lib, vec![press]);
+    }
+    assert_eq!(reader.think.take(), Some(0));
+    let kept = lib.books[0].passages.clone();
+    assert_eq!(kept[0].words, "Chapter");
+    let meta = Connection::open(lib.books[0].dir.join("metadata.db")).unwrap();
+    let words: Vec<String> = meta
+        .prepare("SELECT words FROM passages ORDER BY start")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(words, ["Chapter", &kept[1].words, "line here"]);
+    drop((meta, lib));
+    let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert_eq!(lib.books[0].passages, kept);
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    frame(&mut reader, &mut lib, vec![]);
+    frame(&mut reader, &mut lib, key(Key::A, Modifiers::CTRL));
+    assert!(reader.bar.is_none());
+    frame(&mut reader, &mut lib, key(Key::N, Modifiers::NONE));
+    assert_eq!(reader.think, Some(0));
+    assert_eq!(lib.books[0].passages.len(), 1);
+    assert_eq!(
+        lib.books[0].passages[0].words,
+        "Chapter One\nEvery garden keeps time.\nSlow roots, patient rain.\nLast line here."
+    );
+    let mut damaged = lib.books[0].passages.clone();
+    damaged[0].stop = 4000;
+    lib.update(id, Change::Passages(damaged)).unwrap();
+    frame(&mut reader, &mut lib, key(Key::A, Modifiers::CTRL));
+    frame(&mut reader, &mut lib, key(Key::H, Modifiers::NONE));
+    assert!(lib.books[0].passages[0].stop < 100);
+}
+
+#[test]
+fn kept_passages_hold_whole_words() {
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(
+        &path,
+        STORY.replace(
+            "<p>First &amp; <emphasis>last</emphasis>.</p>",
+            "<p>It is not the years in your life that count.</p><p>Дорога шла через тихий сад.</p><p>We don’t stop on a well-known path.</p><p>Every garden keeps time.</p><p>“Stay,” she said—softly—‘now’ or 'later' - fine.</p><p>園丁沒有日曆她知道季節</p><p>คนสวนไม่มีปฏิทิน</p><p>iPhone手机 정원사는 달력이 없다</p><p>من می\u{200c}خواهم</p><p>Old orchard<sup>12</sup> rests on the 19<sup>th</sup> day.</p>",
+        ),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.db
+        .execute(
+            "UPDATE books SET content=replace(content,'garden','gar'||char(173)||'den')",
+            [],
+        )
+        .unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        time.set(time.get() + 0.01);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 900.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let page = frame(&mut reader, &mut lib, vec![]);
+    let find = |words: &str| {
+        page.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let text = t.galley.text();
+                    let start = text[..text.find(words)?].chars().count();
+                    let row = &t.galley.rows[0];
+                    let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                    Some(
+                        [start, start + words.chars().count()]
+                            .map(|n| left + vec2(row.x_offset(n), 0.)),
+                    )
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{words}"))
+    };
+    for (n, (picked, expected)) in [
+        ("ars in your lif", "years in your life"),
+        ("t the", "not the"),
+        ("рога шла чер", "Дорога шла через"),
+        ("ти", "тихий"),
+        ("on’t st", "don’t stop"),
+        ("’", "don’t"),
+        ("ell-kno", "well-known"),
+        ("know", "well-known"),
+        ("en kee", "garden keeps"),
+        ("\u{2060}den", "garden"),
+        ("tay,” she sai", "Stay,” she said"),
+        ("oftl", "softly"),
+        ("ow’ o", "now’ or"),
+        ("ate", "later"),
+        ("r' - fi", "later' - fine"),
+        ("有日曆", "有日曆"),
+        ("สวน", "สวน"),
+        ("hone", "iPhone"),
+        ("机", "机"),
+        ("원사는 달", "정원사는 달력이"),
+        ("خواهم", "می\u{200c}خواهم"),
+        ("orch", "orchard"),
+        ("2", "12"),
+        ("19", "19th"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lib.update(id, Change::Passages(vec![])).unwrap();
+        time.set(time.get() + 1.);
+        let [from, to] = find(picked);
+        let mut copied = vec![];
+        for events in [
+            vec![Event::PointerMoved(from)],
+            vec![button(from, true)],
+            vec![Event::PointerMoved(to + vec2(0., 12.))],
+            vec![Event::PointerMoved(to)],
+            vec![button(to, false)],
+            vec![Event::Copy],
+            key(if n % 2 == 0 { Key::H } else { Key::N }),
+        ] {
+            copied.extend(
+                frame(&mut reader, &mut lib, events)
+                    .platform_output
+                    .commands,
+            );
+        }
+        let plain = picked.replace('\u{2060}', "");
+        assert!(
+            matches!(&copied[..], [OutputCommand::CopyText(s)] if *s == plain),
+            "{picked}: {copied:?}"
+        );
+        assert_eq!(lib.books[0].passages.len(), 1, "{picked}");
+        assert_eq!(lib.books[0].passages[0].words, expected, "{picked}");
+        assert_eq!(reader.think.take().is_some(), n % 2 == 1);
+    }
+    lib.update(id, Change::Passages(vec![])).unwrap();
+    time.set(time.get() + 1.);
+    let at = find("den keeps")[0] + vec2(4., 0.);
+    frame(&mut reader, &mut lib, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false, true, false] {
+        frame(&mut reader, &mut lib, vec![button(at, pressed)]);
+    }
+    frame(&mut reader, &mut lib, key(Key::H));
+    let whole = lib.books[0].passages[0].clone();
+    assert_eq!(whole.words, "garden");
+    assert_eq!(whole.stop - whole.start, "gar\u{ad}den".chars().count());
+    let start = "Chapter One\nIt is not the ye".chars().count();
+    lib.update(
+        id,
+        Change::Passages(vec![Passage {
+            start,
+            stop: start + "ars in".chars().count(),
+            words: "ars in".into(),
+            thoughts: vec![(3, "Earlier.".into())],
+            kept: 3,
+            seen: 0,
+            resting: false,
+        }]),
+    )
+    .unwrap();
+    time.set(time.get() + 1.);
+    let [from, to] = find("not the ye");
+    for events in [
+        vec![Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![Event::PointerMoved(to)],
+        vec![button(to, false)],
+        key(Key::H),
+    ] {
+        frame(&mut reader, &mut lib, events);
+    }
+    let merged = &lib.books[0].passages;
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].words, "not the years in");
+    assert_eq!((merged[0].kept, merged[0].thoughts.len()), (3, 1));
+    time.set(time.get() + 1.);
+    let [from, to] = find("the ye");
+    for events in [
+        vec![Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![Event::PointerMoved(to)],
+        vec![button(to, false)],
+    ] {
+        frame(&mut reader, &mut lib, events);
+    }
+    let shown = frame(&mut reader, &mut lib, vec![]);
+    let at = shown
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Copy" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+        .unwrap();
+    let mut copied = vec![];
+    for events in [
+        vec![Event::PointerMoved(at)],
+        vec![button(at, true)],
+        vec![button(at, false)],
+    ] {
+        copied.extend(
+            frame(&mut reader, &mut lib, events)
+                .platform_output
+                .commands,
+        );
+    }
+    assert!(
+        matches!(&copied[..], [OutputCommand::CopyText(s)] if s == "the ye"),
+        "{copied:?}"
+    );
+    lib.update(id, Change::Passages(vec![])).unwrap();
+    for (n, picked) in ["園丁沒有日曆", "她知道季節"].into_iter().enumerate() {
+        time.set(time.get() + 1.);
+        let [from, to] = find(picked);
+        for events in [
+            vec![Event::PointerMoved(from)],
+            vec![button(from, true)],
+            vec![Event::PointerMoved(to)],
+            vec![button(to, false)],
+        ] {
+            frame(&mut reader, &mut lib, events);
+        }
+        for (panel, kept) in [(true, n), (false, n + 1)] {
+            reader.panel = panel;
+            frame(&mut reader, &mut lib, key(Key::H));
+            assert_eq!(lib.books[0].passages.len(), kept, "{picked}");
+        }
+        let left = frame(&mut reader, &mut lib, vec![Event::Copy]);
+        assert!(left.platform_output.commands.is_empty());
+    }
+}
+
+#[test]
+fn kept_passages_merge_without_loss_and_respect_the_limit() {
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..70)
+        .map(|n| {
+            format!(
+                "<p>Paragraph {n} is a calm one, with room for exactly eighty letters in it.</p>"
+            )
+        })
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace(
+            "<p>First &amp; <emphasis>last</emphasis>.</p>",
+            &format!("<p>one two three four five six seven eight nine ten</p>{body}"),
+        ),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        time.set(time.get() + 0.01);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    let texts = |out: &FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let page = frame(&mut reader, &mut lib, vec![]);
+    let find = |words: &str| {
+        page.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let text = t.galley.text();
+                    let start = text[..text.find(words)?].chars().count();
+                    let row = &t.galley.rows[0];
+                    let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                    Some(
+                        [start, start + words.chars().count()]
+                            .map(|n| left + vec2(row.x_offset(n), 0.)),
+                    )
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{words}"))
+    };
+    let pick = |reader: &mut Reader, lib: &mut Library, words: &str, name: Key| {
+        time.set(time.get() + 1.);
+        let [from, to] = find(words);
+        frame(reader, lib, vec![Event::PointerMoved(from)]);
+        frame(reader, lib, vec![button(from, true)]);
+        frame(reader, lib, vec![Event::PointerMoved(to)]);
+        let shown = frame(reader, lib, vec![button(to, false)]);
+        frame(reader, lib, key(name, Modifiers::NONE));
+        texts(&shown)
+    };
+    let late = "SELECT strftime('%H%M%S','now','localtime')>='235950'";
+    if lib.db.query_row(late, [], |r| r.get(0)).unwrap() {
+        std::thread::sleep(Duration::from_secs(12));
+    }
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let base = "Chapter One\n".chars().count();
+    let line = "one two three four five six seven eight nine ten";
+    let passage =
+        |words: &str, day: i64, seen: i64, resting: bool, notes: &[(i64, &str)]| Passage {
+            start: base + line.find(words).unwrap(),
+            stop: base + line.find(words).unwrap() + words.len(),
+            words: words.into(),
+            thoughts: notes.iter().map(|n| (n.0, n.1.into())).collect(),
+            kept: day,
+            seen,
+            resting,
+        };
+    let old = vec![
+        passage("two three", 9, 40, true, &[(30, "Later."), (31, "Last.")]),
+        passage("five six", 7, 50, true, &[(8, "Early."), (30, "Same day.")]),
+        passage("nine ten", 5, 60, true, &[]),
+    ];
+    lib.update(id, Change::Passages(old.clone())).unwrap();
+    pick(&mut reader, &mut lib, "three four five", Key::H);
+    assert_eq!(
+        lib.books[0].passages,
+        [
+            Passage {
+                kept: 7,
+                seen: 50,
+                resting: true,
+                ..passage(
+                    "two three four five six",
+                    0,
+                    0,
+                    true,
+                    &[
+                        (8, "Early."),
+                        (30, "Later."),
+                        (30, "Same day."),
+                        (31, "Last.")
+                    ]
+                )
+            },
+            old[2].clone()
+        ]
+    );
+    let mut woken = old.clone();
+    woken[1].resting = false;
+    lib.update(id, Change::Passages(woken)).unwrap();
+    pick(&mut reader, &mut lib, "three four five", Key::H);
+    assert!(!lib.books[0].passages[0].resting);
+    lib.update(id, Change::Passages(old.clone())).unwrap();
+    pick(&mut reader, &mut lib, "four", Key::H);
+    let kept = lib.books[0].passages.clone();
+    assert_eq!(kept.len(), 4);
+    assert_eq!([&kept[0], &kept[2], &kept[3]], [&old[0], &old[1], &old[2]]);
+    assert_eq!(kept[1], passage("four", today, 0, false, &[]));
+    let version = lib.version;
+    for (words, held) in [
+        ("two three", 0),
+        ("three", 0),
+        ("wo thr", 0),
+        ("four", 1),
+        ("ine ten", 3),
+        ("nine", 3),
+    ] {
+        pick(&mut reader, &mut lib, words, Key::H);
+        assert_eq!(reader.think, None);
+        pick(&mut reader, &mut lib, words, Key::N);
+        assert_eq!(reader.think.take(), Some(kept[held].start), "{words}");
+    }
+    assert_eq!((lib.version, &lib.books[0].passages), (version, &kept));
+    let start = base + line.find("nine").unwrap();
+    for (length, fits) in [(5000, true), (5001, false)] {
+        let long = Passage {
+            stop: start + length,
+            ..passage("ten", 3, 0, false, &[(4, "Kept.")])
+        };
+        lib.update(id, Change::Passages(vec![long.clone()]))
+            .unwrap();
+        let shown = pick(&mut reader, &mut lib, "ine ten", Key::H);
+        let after = texts(&frame(&mut reader, &mut lib, vec![]));
+        for (name, wanted) in [("Too long to keep", !fits), ("Keep", fits), ("Copy", true)] {
+            assert_eq!(shown.iter().any(|t| t == name), wanted, "{name} {length}");
+        }
+        assert_eq!(after.iter().any(|t| t == "Too long to keep"), !fits);
+        let now = &lib.books[0].passages;
+        if fits {
+            let ends = [now[0].start, now[0].stop];
+            assert_eq!((now.len(), ends), (1, [start, start + length]));
+            assert!(now[0].words.starts_with("nine ten\nParagraph 0 is a calm"));
+            assert_eq!((now[0].kept, &now[0].thoughts), (3, &long.thoughts));
+        } else {
+            assert_eq!(now, &[long]);
+        }
+        frame(&mut reader, &mut lib, key(Key::Escape, Modifiers::NONE));
+    }
+    lib.update(id, Change::Passages(vec![])).unwrap();
+    let version = lib.version;
+    for name in [Key::H, Key::N] {
+        frame(&mut reader, &mut lib, key(Key::A, Modifiers::CTRL));
+        assert!(reader.bar.is_none());
+        frame(&mut reader, &mut lib, key(name, Modifiers::NONE));
+        let shown = texts(&frame(&mut reader, &mut lib, vec![]));
+        assert!(shown.iter().any(|t| t == "Too long to keep"));
+        assert!(reader.bar.is_some() && reader.think.is_none());
+        frame(&mut reader, &mut lib, key(Key::Escape, Modifiers::NONE));
+        assert!(reader.bar.is_none());
+    }
+    assert_eq!(lib.version, version);
+}
+
+#[test]
+fn failed_keeps_leave_the_selection_for_another_try() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY.replace("First", "Quiet garden paths")).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    let away = meta.with_extension("away");
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    reader.dictionary.enabled = false;
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.reader = Some(reader);
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Bold",
+        "Regular",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut window = eframe::Frame::_new_kittest();
+    let time = std::cell::Cell::new(0.);
+    let mut frame = |app: &mut App, events: Vec<Event>| {
+        time.set(time.get() + 0.01);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.update(ctx, &mut window))
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let page = frame(&mut app, vec![]);
+    std::thread::sleep(Duration::from_millis(520));
+    let [from, to] = page
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text().starts_with("Quiet garden paths") => {
+                let row = &t.galley.rows[0];
+                let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                Some([6, 18].map(|n| left + vec2(row.x_offset(n), 0.)))
+            }
+            _ => None,
+        })
+        .unwrap();
+    for events in [
+        vec![Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![Event::PointerMoved(to)],
+        vec![button(to, false)],
+    ] {
+        frame(&mut app, events);
+    }
+    fs::rename(&meta, &away).unwrap();
+    for name in [Key::H, Key::N] {
+        assert!(app.reader.as_ref().unwrap().bar.is_some());
+        frame(&mut app, key(name));
+        assert!(app.error.starts_with("Couldn’t keep this passage\n"));
+        assert!(app.lib.as_ref().unwrap().books[0].passages.is_empty());
+        frame(&mut app, vec![]);
+        let reader = app.reader.as_ref().unwrap();
+        assert!(reader.bar.is_none() && reader.think.is_none() && app.note.is_none());
+        frame(&mut app, key(Key::Escape));
+        assert!(app.error.is_empty() && app.reader.is_some());
+        frame(&mut app, vec![]);
+    }
+    fs::rename(&away, &meta).unwrap();
+    frame(&mut app, key(Key::H));
+    assert!(app.error.is_empty());
+    assert_eq!(
+        app.lib.as_ref().unwrap().books[0].passages[0].words,
+        "garden paths"
+    );
+    frame(&mut app, vec![]);
+    assert!(app.reader.as_ref().unwrap().bar.is_none());
+}
+
+#[test]
+fn escape_closes_the_selection_bar_before_the_book() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY.replace("First", "Quiet garden paths")).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    reader.dictionary.enabled = false;
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.reader = Some(reader);
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Bold",
+        "Regular",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut window = eframe::Frame::_new_kittest();
+    let time = std::cell::Cell::new(0.);
+    let mut frame = |app: &mut App, events: Vec<Event>| {
+        time.set(time.get() + 0.01);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.update(ctx, &mut window))
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    let page = frame(&mut app, vec![]);
+    std::thread::sleep(Duration::from_millis(520));
+    let [from, to] = page
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text().starts_with("Quiet garden paths") => {
+                let row = &t.galley.rows[0];
+                let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                Some([6, 18].map(|n| left + vec2(row.x_offset(n), 0.)))
+            }
+            _ => None,
+        })
+        .unwrap();
+    for events in [
+        vec![Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![Event::PointerMoved(to)],
+        vec![button(to, false)],
+        vec![],
+    ] {
+        frame(&mut app, events);
+    }
+    assert!(app.reader.as_ref().unwrap().bar.is_some());
+    frame(&mut app, key(Key::Escape, Modifiers::NONE));
+    let reader = app.reader.as_ref().unwrap();
+    assert!(reader.bar.is_none());
+    let copied = frame(&mut app, vec![Event::Copy]).platform_output.commands;
+    assert!(copied.is_empty(), "{copied:?}");
+    frame(&mut app, key(Key::H, Modifiers::NONE));
+    assert!(app.lib.as_ref().unwrap().books[0].passages.is_empty());
+    frame(&mut app, key(Key::Escape, Modifiers::NONE));
+    assert!(app.reader.is_none());
+}
+
+#[test]
+fn selection_bar_stays_clear_of_text_and_never_competes_with_the_dictionary() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..60)
+        .map(|n| format!("<p>Row {n} garden river water light house time.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let width = std::cell::Cell::new(900.);
+    let covered = std::cell::Cell::new(false);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, active: bool, events: Vec<Event>| {
+        time.set(time.get() + 0.01);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width.get(), 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut look = Appearance::default();
+                reader
+                    .show(ui, lib, &mut look, active, false, covered.get())
+                    .unwrap();
+            });
+        })
+    };
+    let find = |out: &FullOutput, words: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let text = t.galley.text();
+                    let start = text[..text.find(words)?].chars().count();
+                    let row = &t.galley.rows[0];
+                    let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                    let reach = vec2(0., row.size.y / 2.);
+                    let [from, to] = [start, start + words.chars().count()]
+                        .map(|n| left + vec2(row.x_offset(n), 0.));
+                    Some(Rect::from_min_max(from - reach, to + reach))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{words}"))
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    let wheel = Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., -1.),
+        modifiers: Modifiers::NONE,
+    };
+    let double = |reader: &mut Reader, lib: &mut Library, at: Pos2| {
+        time.set(time.get() + 1.);
+        frame(reader, lib, true, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false, true, false] {
+            frame(reader, lib, true, vec![button(at, pressed)]);
+        }
+    };
+    let page = frame(&mut reader, &mut lib, true, vec![]);
+    let word = find(&page, "garden");
+    let last = (0..60)
+        .rev()
+        .find_map(|n| {
+            let name = format!("Row {n} garden");
+            page.shapes
+                .iter()
+                .any(|s| {
+                    matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with(&name))
+                        && s.shape.visual_bounding_rect().bottom() < 640.
+                })
+                .then_some(name)
+        })
+        .unwrap();
+    let low = find(&page, &last);
+    frame(
+        &mut reader,
+        &mut lib,
+        true,
+        vec![Event::PointerMoved(word.center())],
+    );
+    assert_eq!(reader.dictionary.word, "garden");
+    double(&mut reader, &mut lib, word.center());
+    let bar = reader.bar.unwrap();
+    assert_eq!(bar.height(), 40.);
+    assert_eq!(bar.top(), (word.bottom() + 10.).round());
+    assert!((bar.center().x - word.center().x).abs() < 1., "{bar:?}");
+    assert!(reader.dictionary.word.is_empty());
+    for step in [vec2(1., 0.), vec2(2., 3.)] {
+        let moved = vec![Event::PointerMoved(word.center() + step)];
+        frame(&mut reader, &mut lib, true, moved);
+        assert!(reader.dictionary.word.is_empty() && reader.dictionary.deadline.is_none());
+    }
+    frame(&mut reader, &mut lib, true, vec![]);
+    let idle = frame(&mut reader, &mut lib, true, vec![]);
+    assert!(idle.viewport_output[&ViewportId::ROOT].repaint_delay > Duration::from_secs(60));
+    let behind = (0..60)
+        .map(|n| format!("Row {n} garden river water light house time."))
+        .filter_map(|line| {
+            let shape = page
+                .shapes
+                .iter()
+                .find(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == line))?;
+            let area = shape.shape.visual_bounding_rect();
+            (area.top() > bar.top() - 20. && area.bottom() < bar.bottom() + 20.).then_some(area)
+        })
+        .next()
+        .unwrap();
+    let over = pos2(bar.left() + 2., behind.center().y);
+    assert!(bar.contains(over));
+    let icon = |out: FullOutput| out.platform_output.cursor_icon;
+    assert_eq!(
+        icon(frame(
+            &mut reader,
+            &mut lib,
+            true,
+            vec![Event::PointerMoved(over)]
+        )),
+        CursorIcon::Default
+    );
+    assert!(reader.dictionary.word.is_empty());
+    frame(&mut reader, &mut lib, true, vec![button(over, true)]);
+    assert!(reader.bar.is_some());
+    frame(&mut reader, &mut lib, true, vec![button(over, false)]);
+    assert!(reader.bar.is_some());
+    let copied = frame(&mut reader, &mut lib, true, vec![Event::Copy]);
+    assert!(
+        matches!(&copied.platform_output.commands[..], [OutputCommand::CopyText(s)] if s == "garden")
+    );
+    frame(&mut reader, &mut lib, true, vec![]);
+    assert!(reader.bar.is_none());
+    double(&mut reader, &mut lib, word.center());
+    frame(&mut reader, &mut lib, false, vec![]);
+    assert!(reader.bar.is_none());
+    frame(&mut reader, &mut lib, true, vec![]);
+    assert!(reader.bar.is_some());
+    frame(&mut reader, &mut lib, true, key(Key::A, Modifiers::CTRL));
+    assert!(reader.bar.is_none());
+    double(&mut reader, &mut lib, word.center());
+    for open in [true, false] {
+        assert_eq!(reader.bar.is_some(), open);
+        reader.panel = open;
+        frame(&mut reader, &mut lib, true, vec![]);
+        assert!(reader.bar.is_none());
+    }
+    double(&mut reader, &mut lib, word.center());
+    for (size, shown) in [(860., true), (900., false)] {
+        assert_eq!(reader.bar.is_some(), shown);
+        width.set(size);
+        frame(&mut reader, &mut lib, true, vec![]);
+        assert!(reader.bar.is_none());
+    }
+    double(&mut reader, &mut lib, word.center());
+    assert!(reader.bar.is_some());
+    frame(
+        &mut reader,
+        &mut lib,
+        true,
+        key(Key::Escape, Modifiers::NONE),
+    );
+    assert!(reader.bar.is_none());
+    frame(
+        &mut reader,
+        &mut lib,
+        true,
+        vec![Event::PointerMoved(word.center())],
+    );
+    assert_eq!(reader.dictionary.word, "garden");
+    double(&mut reader, &mut lib, word.center());
+    covered.set(true);
+    let toolbar = pos2(450., 20.);
+    frame(
+        &mut reader,
+        &mut lib,
+        true,
+        vec![Event::PointerMoved(toolbar)],
+    );
+    assert!(reader.bar.is_some());
+    for pressed in [true, false] {
+        frame(&mut reader, &mut lib, true, vec![button(toolbar, pressed)]);
+        assert!(reader.bar.is_none());
+    }
+    covered.set(false);
+    let copied = frame(&mut reader, &mut lib, true, vec![Event::Copy]);
+    assert_eq!(copied.platform_output.commands.len(), 1);
+    double(&mut reader, &mut lib, word.center());
+    let elsewhere = find(&page, "Row 4 garden").center();
+    time.set(time.get() + 1.);
+    frame(
+        &mut reader,
+        &mut lib,
+        true,
+        vec![Event::PointerMoved(elsewhere)],
+    );
+    for pressed in [true, false] {
+        frame(
+            &mut reader,
+            &mut lib,
+            true,
+            vec![button(elsewhere, pressed)],
+        );
+        assert!(reader.bar.is_none() && reader.think.is_none());
+    }
+    assert!(
+        frame(&mut reader, &mut lib, true, vec![Event::Copy])
+            .platform_output
+            .commands
+            .is_empty()
+    );
+    double(&mut reader, &mut lib, low.center());
+    let bar = reader.bar.unwrap();
+    assert_eq!(bar.bottom(), (low.top() - 10.).round());
+    time.set(time.get() + 1.);
+    let first = find(&page, "Chapter").left_center();
+    for events in [
+        vec![Event::PointerMoved(first)],
+        vec![button(first, true)],
+        vec![Event::PointerMoved(low.right_center() + vec2(4., 0.))],
+        vec![button(low.right_center() + vec2(4., 0.), false)],
+    ] {
+        frame(&mut reader, &mut lib, true, events);
+    }
+    let bar = reader.bar.unwrap();
+    assert!(bar.top() >= 56. && bar.bottom() <= 700. - 8., "{bar:?}");
+    frame(&mut reader, &mut lib, true, vec![wheel]);
+    assert!(reader.bar.is_none());
+    let mut resting = false;
+    while !resting {
+        std::thread::sleep(Duration::from_millis(5));
+        let out = frame(&mut reader, &mut lib, true, vec![]);
+        assert!(reader.bar.is_none());
+        resting = out.viewport_output[&ViewportId::ROOT].repaint_delay > Duration::from_secs(1);
+    }
+    frame(&mut reader, &mut lib, true, key(Key::H, Modifiers::NONE));
+    assert_eq!(lib.books[0].passages.len(), 1);
+    assert!(
+        lib.books[0].passages[0]
+            .words
+            .starts_with("Chapter One\nRow 0")
+    );
+}
+
+#[test]
+fn highlights_move_exactly_with_their_words() {
+    use library::Passage;
+    let paragraph = |n: usize| {
+        format!(
+            "Row {n} holds a quiet garden beside the river, and the long road home bends twice before the water, then it wraps onto a second line."
+        )
+    };
+    let plain = (0..90).fold("Chapter One\n".to_owned(), |text, n| {
+        text + &paragraph(n) + "\n"
+    });
+    for ratio in [1f32, 1.25, 1.5] {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        let body = (0..90)
+            .map(|n| format!("<p>{}</p>", paragraph(n)))
+            .collect::<String>();
+        fs::write(
+            &path,
+            STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+        )
+        .unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let id = lib.import(&path).unwrap();
+        let list: Vec<_> = (0..90)
+            .map(|n| {
+                let from = plain.find(&paragraph(n)).unwrap();
+                let at = |words: &str| {
+                    let byte = from + paragraph(n).find(words).unwrap();
+                    plain[..byte].chars().count()
+                };
+                Passage {
+                    start: at("holds"),
+                    stop: at(" line."),
+                    words: String::new(),
+                    thoughts: vec![],
+                    kept: 1,
+                    seen: 0,
+                    resting: false,
+                }
+            })
+            .collect();
+        lib.update(id, Change::Passages(list)).unwrap();
+        let mut reader = Reader::open(&mut lib, id).unwrap();
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in ["Regular", "Italic", "Bold", "BoldItalic"] {
+            fonts.families.insert(
+                FontFamily::Name(name.into()),
+                fonts.families[&FontFamily::Proportional].clone(),
+            );
+        }
+        ctx.set_fonts(fonts);
+        let mut drift = 0f32;
+        let mut frame = |events: Vec<Event>| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(ratio);
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    reader
+                        .show(ui, &mut lib, &mut Appearance::default(), true, true, false)
+                        .unwrap();
+                });
+                drift = 0.;
+                if let Some((layer, first, last, shift)) = reader.drift.take() {
+                    drift = -shift * ratio;
+                    ctx.graphics(|g| {
+                        let list = g.get(layer).unwrap();
+                        let moved: Vec<_> = list.all_entries().take(last).skip(first).collect();
+                        assert!(moved.iter().any(|s| matches!(s.shape, Shape::Text(_))));
+                        assert!(!moved.iter().any(|s| matches!(s.shape, Shape::Mesh(_))));
+                    });
+                }
+            });
+            let mut marks: Vec<Vec<(Rect, f32)>> = vec![];
+            let mut under = 0;
+            for (n, s) in out.shapes.iter().enumerate() {
+                if let Shape::Mesh(mesh) = &s.shape {
+                    under = n;
+                    for corner in mesh.vertices.chunks(4) {
+                        let area = Rect::from_two_pos(corner[0].pos, corner[3].pos) * ratio;
+                        for x in [area.left(), area.right(), area.top(), area.bottom()] {
+                            assert!((x - x.round()).abs() < 0.01, "{area:?}");
+                        }
+                        let alpha = f32::from(corner[0].color.a());
+                        match marks.last_mut() {
+                            Some(strips)
+                                if (strips.last().unwrap().0.bottom() - area.top()).abs() < 0.1
+                                    && (strips[0].0.left() - area.left()).abs() < 0.1 =>
+                            {
+                                strips.push((area, alpha))
+                            }
+                            _ => marks.push(vec![(area, alpha)]),
+                        }
+                    }
+                }
+            }
+            let mut rows = vec![];
+            for (n, s) in out.shapes.iter().enumerate() {
+                if let Shape::Text(t) = &s.shape
+                    && t.galley.text().starts_with("Row ")
+                {
+                    assert!(n > under);
+                    let text: Vec<char> = t.galley.text().chars().collect();
+                    let find = |words: &str| {
+                        let byte = t.galley.text().find(words).unwrap();
+                        t.galley.text()[..byte].chars().count()
+                    };
+                    let [start, stop] = [find("holds"), find(" line.")];
+                    let number = t.galley.text().split(' ').nth(1).unwrap().to_owned();
+                    let mut index = 0;
+                    for (k, row) in t.galley.rows.iter().enumerate() {
+                        let end = index + row.glyphs.len();
+                        let from = start.max(index);
+                        let mut to = stop.min(end);
+                        while to > from && text[to - 1] == ' ' {
+                            to -= 1;
+                        }
+                        let y = (t.pos.y * ratio).round() - drift;
+                        let area = Rect::from_min_max(
+                            pos2(t.pos.x + row.pos.x + row.x_offset(from - index), 0.) * ratio,
+                            pos2(t.pos.x + row.pos.x + row.x_offset(to - index), 0.) * ratio,
+                        );
+                        let top = y + row.pos.y * ratio;
+                        rows.push((
+                            (number.clone(), k),
+                            area.x_range(),
+                            [top, top + row.size.y * ratio],
+                        ));
+                        index = end;
+                    }
+                }
+            }
+            assert_eq!(marks.len(), rows.len());
+            (marks, rows, drift)
+        };
+        let (marks, rows, drift) = frame(vec![]);
+        assert!(drift == 0. && rows.len() > 8);
+        let [tint, line] = [marks[0][0].1, marks[0].last().unwrap().1];
+        assert_eq!([tint, line], [97., 191.]);
+        for (strips, (_, x, [top, bottom])) in marks.iter().zip(&rows) {
+            let tall = bottom - top;
+            assert!((strips[0].0.left() - x.min).abs() <= 0.51, "{strips:?}");
+            assert!((strips[0].0.right() - x.max).abs() <= 0.51, "{strips:?}");
+            let inset = [
+                strips[0].0.top() - top,
+                bottom - strips.last().unwrap().0.bottom(),
+            ];
+            for gap in inset {
+                assert!((0.06..0.12).contains(&(gap / tall)), "{ratio} {gap} {tall}");
+            }
+            let thick = strips.iter().filter(|s| s.1 == line).map(|s| s.0.height());
+            assert_eq!(thick.sum::<f32>(), (1.25 * ratio).round());
+        }
+        let wheel = Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0., -3.),
+            modifiers: Modifiers::NONE,
+        };
+        let mut offsets = HashMap::new();
+        let mut drifts = vec![];
+        let mut ghosts = 0;
+        for n in 0..400 {
+            let (marks, rows, drift) = frame(if n % 100 == 0 {
+                vec![wheel.clone()]
+            } else {
+                vec![]
+            });
+            if drift > 0. {
+                drifts.push(drift);
+            }
+            for (strips, (name, _, [top, bottom])) in marks.iter().zip(&rows) {
+                let [first, last] = [strips[0], *strips.last().unwrap()];
+                let full = strips.iter().find(|s| s.0.height() > 9.).unwrap().1;
+                if full < tint {
+                    ghosts += 1;
+                    continue;
+                }
+                let edges = if drift > 0. {
+                    let seam = strips
+                        .iter()
+                        .find(|s| {
+                            s.0.height() < 1.1
+                                && s.1 > tint - 0.5
+                                && s.0.top() > first.0.top() + 1.5
+                        })
+                        .unwrap();
+                    [
+                        first.0.bottom() - first.1 / tint - top,
+                        seam.0.bottom() - (seam.1 - tint) / (line - tint) - top,
+                        last.0.top() + last.1 / line - bottom,
+                    ]
+                } else {
+                    [
+                        first.0.top() - top,
+                        first.0.bottom() - top,
+                        last.0.bottom() - bottom,
+                    ]
+                };
+                let held = *offsets.entry(name.clone()).or_insert(edges);
+                for (now, then) in edges.into_iter().zip(held) {
+                    assert!(
+                        (now - then).abs() < 0.03,
+                        "{ratio} {drift} {name:?} {now} {then}"
+                    );
+                }
+            }
+        }
+        assert!(drifts.len() > 60 && ghosts > 60);
+        for part in [0.0..0.3, 0.3..0.7, 0.7..1.0] {
+            assert!(drifts.iter().any(|d| part.contains(d)));
+        }
+    }
+}
+
+#[test]
+fn highlights_keep_every_page_readable() {
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(
+        id,
+        Change::Passages(vec![Passage {
+            start: 12,
+            stop: 24,
+            words: "First & last".into(),
+            thoughts: vec![(1, "Calm.".into())],
+            kept: 1,
+            seen: 0,
+            resting: false,
+        }]),
+    )
+    .unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Regular", "Italic", "Bold", "BoldItalic"] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let level = |rgb: [f32; 3]| {
+        let [r, g, b] = rgb.map(|v| {
+            let v = v / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let contrast = |a: [f32; 3], b: [f32; 3]| {
+        let [a, b] = [level(a), level(b)];
+        a.max(b) / a.min(b)
+    };
+    let mut pages: Vec<([u8; 3], [u8; 3])> = THEMES.iter().map(|t| (t.1, t.2)).collect();
+    pages.extend([
+        ([255; 3], [0; 3]),
+        ([0; 3], [255; 3]),
+        ([20, 20, 20], [140, 140, 140]),
+        ([90, 90, 90], [226, 220, 208]),
+        ([128, 128, 128], [16, 16, 16]),
+        ([120, 110, 100], [160, 150, 140]),
+        ([217, 151, 59], [38, 41, 43]),
+        ([40, 60, 90], [170, 150, 120]),
+        ([30, 30, 30], [170, 170, 170]),
+        ([30, 30, 30], [150, 150, 150]),
+        ([20, 20, 20], [160, 155, 150]),
+    ]);
+    let mut used = std::collections::HashSet::new();
+    for (n, (paper, ink)) in pages.into_iter().enumerate() {
+        let mut look = Appearance {
+            paper,
+            ink,
+            ..Appearance::default()
+        };
+        let mut reader = Reader::open(&mut lib, id).unwrap();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            focused: true,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, &mut lib, &mut look, true, false, false)
+                    .unwrap();
+            });
+        });
+        let mesh = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            })
+            .unwrap();
+        let [paper, ink] = [paper, ink].map(|rgb| rgb.map(f32::from));
+        let over = |c: Color32| {
+            let left = 1. - f32::from(c.a()) / 255.;
+            [
+                f32::from(c.r()) + paper[0] * left,
+                f32::from(c.g()) + paper[1] * left,
+                f32::from(c.b()) + paper[2] * left,
+            ]
+        };
+        let wash = mesh.vertices[0].color;
+        let own = contrast(paper, ink);
+        let floor = if own >= 4.5 { 4.5 } else { own * 0.9 };
+        let reached = contrast(over(wash), ink);
+        used.insert(wash.a());
+        if n < 4 {
+            assert!(reached >= 4.5, "{n} {reached}");
+        }
+        assert!(reached >= floor - 0.03 || wash.a() == 36, "{n} {reached}");
+        for strong in [97u8, 77, 56] {
+            if strong > wash.a() {
+                let k = f32::from(strong) / 255.;
+                let mixed = [217., 151., 59.]
+                    .into_iter()
+                    .zip(paper)
+                    .map(|(gold, p)| gold * k + p * (1. - k))
+                    .collect::<Vec<_>>();
+                let missed = contrast([mixed[0], mixed[1], mixed[2]], ink);
+                assert!(missed < floor + 0.03, "{n} {missed} {floor}");
+            }
+        }
+        let line = mesh.vertices.last().unwrap().color;
+        assert_eq!(line.a(), 191);
+        let [brown, gold] = [[138., 90., 59.], [217., 151., 59.]];
+        let best = contrast(paper, brown).max(contrast(paper, gold));
+        let rule = [line.r(), line.g(), line.b()].map(|v| f32::from(v) * 255. / 191.);
+        assert!((contrast(paper, rule) - best).abs() < 0.1, "{n} {rule:?}");
+        let dot = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Circle(c) => Some(c),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(dot.radius, 3.);
+        let tone = [dot.fill.r(), dot.fill.g(), dot.fill.b()].map(f32::from);
+        assert!((contrast(paper, tone) - best).abs() < 0.03);
+    }
+    assert!(used.len() > 2, "{used:?}");
+}
+
+#[test]
+fn clicking_a_highlight_opens_its_note_but_selecting_does_not() {
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..60)
+        .map(|n| format!("<p>Row {n} garden river water light house time.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let plain = (0..60).fold("Chapter One\n".to_owned(), |text, n| {
+        text + &format!("Row {n} garden river water light house time.\n")
+    });
+    let at = |words: &str| plain.find(words).unwrap();
+    let [first, second] = [
+        [at("garden"), at("Row 1 garden") + "Row 1 garden".len()],
+        [at("Row 4 garden") + 6, at("Row 4 garden") + 18],
+    ];
+    let list = [(first, vec![(1, "Calm.".to_owned())]), (second, vec![])]
+        .map(|([start, stop], thoughts)| Passage {
+            start,
+            stop,
+            words: "kept".into(),
+            thoughts,
+            kept: 1,
+            seen: 0,
+            resting: false,
+        })
+        .to_vec();
+    lib.update(id, Change::Passages(list)).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    reader.dictionary.enabled = false;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        time.set(time.get() + 0.01);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let find = |out: &FullOutput, words: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let text = t.galley.text();
+                    let start = text[..text.find(words)?].chars().count();
+                    let row = &t.galley.rows[0];
+                    let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                    let reach = vec2(0., row.size.y / 2.);
+                    let [from, to] = [start, start + words.chars().count()]
+                        .map(|n| left + vec2(row.x_offset(n), 0.));
+                    Some(Rect::from_min_max(from - reach, to + reach))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{words}"))
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let page = frame(&mut reader, &mut lib, vec![]);
+    let dots: Vec<_> = page
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Circle(c) => Some(c.center),
+            _ => None,
+        })
+        .collect();
+    let column = find(&page, "Row 1 garden").left() - 38.4;
+    let head = find(&page, "Row 0 garden");
+    assert_eq!(dots.len(), 1);
+    assert!((dots[0].x - column + 14.).abs() < 1.5, "{dots:?} {column}");
+    assert!((dots[0].y - head.center().y).abs() < 1.);
+    let words = find(&page, "Row 0 garden river").right_center() - vec2(12., 0.);
+    let under = find(&page, "Row 1 garden").center();
+    let other = find(&page, "Row 4 garden").right_center() - vec2(12., 0.);
+    let plainly = find(&page, "Row 3 garden").center();
+    for (spot, expected) in [
+        (words, Some(first[0])),
+        (under, Some(first[0])),
+        (dots[0], Some(first[0])),
+        (other, Some(second[0])),
+        (plainly, None),
+        (
+            find(&page, "Row 0 garden").left_center() + vec2(4., 0.),
+            None,
+        ),
+    ] {
+        time.set(time.get() + 1.);
+        let shown = frame(&mut reader, &mut lib, vec![Event::PointerMoved(spot)]);
+        assert_eq!(
+            shown.platform_output.cursor_icon == CursorIcon::PointingHand,
+            expected.is_some()
+        );
+        frame(&mut reader, &mut lib, vec![button(spot, true)]);
+        assert_eq!(reader.think, None);
+        frame(&mut reader, &mut lib, vec![button(spot, false)]);
+        assert_eq!(reader.think.take(), expected);
+        assert!(reader.bar.is_none());
+    }
+    time.set(time.get() + 1.);
+    frame(&mut reader, &mut lib, vec![Event::PointerMoved(words)]);
+    for (step, held) in [(vec2(40., 0.), true), (vec2(80., 0.), true)] {
+        if step.x < 60. {
+            frame(&mut reader, &mut lib, vec![button(words, true)]);
+        }
+        let shown = frame(
+            &mut reader,
+            &mut lib,
+            vec![Event::PointerMoved(words + step)],
+        );
+        assert_eq!(shown.platform_output.cursor_icon == CursorIcon::Text, held);
+    }
+    frame(
+        &mut reader,
+        &mut lib,
+        vec![button(words + vec2(80., 0.), false)],
+    );
+    assert!(reader.think.is_none() && reader.bar.is_some());
+    time.set(time.get() + 1.);
+    for pressed in [true, false] {
+        frame(&mut reader, &mut lib, vec![button(under, pressed)]);
+        assert!(reader.think.is_none() && reader.bar.is_none());
+    }
+    time.set(time.get() + 1.);
+    for pressed in [true, false] {
+        frame(&mut reader, &mut lib, vec![button(under, pressed)]);
+    }
+    assert_eq!(reader.think.take(), Some(first[0]));
+    for pressed in [true, false] {
+        frame(&mut reader, &mut lib, vec![button(under, pressed)]);
+    }
+    assert!(reader.think.is_none() && reader.bar.is_some());
+    let copied = frame(&mut reader, &mut lib, vec![Event::Copy]);
+    assert!(
+        matches!(&copied.platform_output.commands[..], [OutputCommand::CopyText(s)] if s == "garden")
+    );
+    time.set(time.get() + 1.);
+    frame(&mut reader, &mut lib, vec![button(words, true)]);
+    frame(
+        &mut reader,
+        &mut lib,
+        vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0., -1.),
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    frame(&mut reader, &mut lib, vec![button(words, false)]);
+    reader.think = None;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(400) {
+        frame(&mut reader, &mut lib, vec![]);
+    }
+    assert_eq!(reader.spot, None);
+    let page = frame(&mut reader, &mut lib, vec![]);
+    let other = find(&page, "Row 4 garden").right_center() - vec2(12., 0.);
+    for (lines, expected) in [(0., Some(second[0])), (1., None)] {
+        time.set(time.get() + 1.);
+        frame(
+            &mut reader,
+            &mut lib,
+            vec![
+                Event::PointerMoved(other),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0., -lines),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        for pressed in [true, false] {
+            frame(&mut reader, &mut lib, vec![button(other, pressed)]);
+        }
+        assert_eq!(reader.think.take(), expected);
+    }
+    let page = frame(&mut reader, &mut lib, vec![]);
+    for (start, ends) in [
+        (
+            first[0],
+            ["Row 0 garden river water light house time.", "Row 1 garden"],
+        ),
+        (second[0], ["Row 4 garden river", "Row 4 garden river"]),
+    ] {
+        reader.noted = Some(start);
+        frame(&mut reader, &mut lib, vec![]);
+        let spot = reader.spot.unwrap();
+        let [top, bottom] = ends.map(|words| find(&page, words));
+        assert!((spot.top() - top.top()).abs() < 1.);
+        assert!((spot.bottom() - bottom.bottom()).abs() < 1.);
+        assert!((spot.right() - top.right()).abs() < 1.);
+    }
+    reader.noted = Some(5000);
+    frame(&mut reader, &mut lib, vec![]);
+    assert_eq!(reader.spot, None);
+}
+
+#[test]
+fn highlight_changes_blend_only_where_something_changed() {
+    use library::Passage;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(
+        &path,
+        STORY.replace(
+            "<p>First &amp; <emphasis>last</emphasis>.</p>",
+            "<p>alpha bravo charlie delta echo foxtrot golf hotel</p>",
+        ),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let line = "alpha bravo charlie delta echo foxtrot golf hotel";
+    let passage = |words: &str| Passage {
+        start: 12 + line.find(words).unwrap(),
+        stop: 12 + line.find(words).unwrap() + words.len(),
+        words: words.into(),
+        thoughts: vec![],
+        kept: 1,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage("alpha bravo")]))
+        .unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Regular", "Italic", "Bold", "BoldItalic"] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let frame = |reader: &mut Reader, lib: &mut Library, animate: bool| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            focused: true,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, animate, false)
+                    .unwrap();
+            });
+        });
+        let (row, left) = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == line => {
+                    let row = t.galley.rows[0].clone();
+                    let left = t.pos.x + row.pos.x;
+                    Some((row, left))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let levels = line
+            .split(' ')
+            .map(|word| {
+                let start = line.find(word).unwrap();
+                let x = left + (row.x_offset(start) + row.x_offset(start + word.len())) / 2.;
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Mesh(mesh) => Some(mesh),
+                        _ => None,
+                    })
+                    .flat_map(|mesh| mesh.vertices.chunks(4))
+                    .filter(|c| c[0].pos.x < x && x < c[3].pos.x && c[3].pos.y - c[0].pos.y > 9.)
+                    .map(|c| i32::from(c[0].color.a()))
+                    .sum::<i32>()
+            })
+            .collect::<Vec<_>>();
+        let busy = out.viewport_output[&ViewportId::ROOT].repaint_delay < Duration::from_secs(1);
+        (levels, busy)
+    };
+    let full = 97;
+    let still = |held: [i32; 8]| (held.map(|n| n * full).to_vec(), false);
+    assert_eq!(
+        frame(&mut reader, &mut lib, true).0,
+        still([1, 1, 0, 0, 0, 0, 0, 0]).0
+    );
+    frame(&mut reader, &mut lib, true);
+    assert_eq!(
+        frame(&mut reader, &mut lib, true),
+        still([1, 1, 0, 0, 0, 0, 0, 0])
+    );
+    lib.update(
+        id,
+        Change::Passages(vec![passage("alpha bravo charlie delta")]),
+    )
+    .unwrap();
+    let mut last = vec![full, full, 0, 0, 0, 0, 0, 0];
+    let mut steps = vec![];
+    let began = Instant::now();
+    let first = began;
+    let mut lit = None;
+    while began.elapsed() < Duration::from_millis(100) {
+        let shown = lit.map(|at: Instant| at.elapsed());
+        let (now, busy) = frame(&mut reader, &mut lib, true);
+        lit.get_or_insert_with(Instant::now);
+        assert!(busy);
+        let late = shown.is_some_and(|age| age > Duration::from_millis(60));
+        assert!(!late || now[2] > full / 2, "{shown:?} {now:?}");
+        assert_eq!([&now[..2], &now[4..]].concat(), [full, full, 0, 0, 0, 0]);
+        assert!(now[2] == now[3] && now[2] >= last[2]);
+        steps.push(now[2]);
+        last = now;
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(steps[0], 0);
+    assert!(steps.iter().filter(|n| (1..full).contains(n)).count() > 3);
+    lib.update(
+        id,
+        Change::Passages(vec![
+            passage("alpha"),
+            passage("charlie delta echo foxtrot"),
+        ]),
+    )
+    .unwrap();
+    let mut spread = 0;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(320) {
+        let (now, _) = frame(&mut reader, &mut lib, true);
+        assert_eq!(now[0], full);
+        assert!(now[1] <= last[1] && now[2] >= last[2] && now[4] >= last[4]);
+        assert!(now[2] == now[3] && now[4] == now[5] && now[6..] == [0, 0]);
+        assert!(now[2] < full || first.elapsed() > Duration::from_millis(150));
+        spread = spread.max(now[2] - now[4]);
+        last = now;
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(spread > 0);
+    frame(&mut reader, &mut lib, true);
+    assert_eq!(
+        frame(&mut reader, &mut lib, true),
+        still([1, 0, 1, 1, 1, 1, 0, 0])
+    );
+    lib.update(id, Change::Passages(vec![passage("golf")]))
+        .unwrap();
+    assert_eq!(
+        frame(&mut reader, &mut lib, false).0,
+        still([0, 0, 0, 0, 0, 0, 1, 0]).0
+    );
+    frame(&mut reader, &mut lib, false);
+    assert_eq!(
+        frame(&mut reader, &mut lib, false),
+        still([0, 0, 0, 0, 0, 0, 1, 0])
+    );
+}
+
+#[test]
+fn jumps_show_the_passage_at_every_size() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let paragraph = |n: usize| {
+        format!(
+            "Row {n} holds a quiet garden beside the river, and the long road home bends twice before the water, then it wraps onto a second line with the word harbour{n} near its end."
+        )
+    };
+    let oak = ["Oak"; 60].join(" ");
+    let body = (0..200)
+        .map(|n| match n {
+            120 => format!(
+                "<table><tr><td>{}</td><td>{oak}</td></tr><tr><td>Birch</td><td>Quick</td></tr></table>",
+                paragraph(n)
+            ),
+            _ => format!("<p>{}</p>", paragraph(n)),
+        })
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Position(4000, 3., 0.2)).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let plain = (0..200).fold("Chapter One\n".to_owned(), |text, n| {
+        if n == 120 {
+            text + &format!("{}\n{oak}\nBirch\nQuick\n", paragraph(n))
+        } else {
+            text + &paragraph(n) + "\n"
+        }
+    });
+    for (size, ratio, zoom) in [
+        (vec2(900., 700.), 1f32, 100),
+        (vec2(1180., 800.), 1.25, 75),
+        (vec2(2048., 1090.), 1.5, 130),
+        (vec2(520., 480.), 1., 200),
+        (vec2(640., 900.), 1.25, 150),
+    ] {
+        let mut look = Appearance {
+            zoom,
+            ..Appearance::default()
+        };
+        for n in [0, 1, 7, 88, 120, 160, 198, 199] {
+            let word = format!("harbour{n} ");
+            let start = plain[..plain.find(&word).unwrap()].chars().count();
+            let mut reader = Reader::new(&lib, id, Some(start)).unwrap();
+            let mut seen = vec![];
+            for _ in 0..2 {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    focused: true,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(ratio);
+                let out = ctx.run(input, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        reader
+                            .show(ui, &mut lib, &mut look, true, false, false)
+                            .unwrap();
+                    });
+                });
+                let place = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) => {
+                            let at = t.galley.text().find(&word)?;
+                            let mut index = 0;
+                            t.galley.rows.iter().find_map(|row| {
+                                index += row.glyphs.len() + usize::from(row.ends_with_newline);
+                                let top = t.pos.y + row.pos.y;
+                                (at < index).then_some([top, top + row.size.y])
+                            })
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let head = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "Chapter One" => Some(t.pos.y),
+                    _ => None,
+                });
+                seen.push((place, head));
+            }
+            assert_eq!(seen[0], seen[1]);
+            let ([top, bottom], head) = seen[0];
+            assert!(n > 0 || zoom > 100 || head > Some(40.), "{size} {head:?}");
+            let head = head > Some(0.);
+            assert!(top >= 0. && bottom <= size.y, "{size} {zoom} {n} {top}");
+            let off = top - size.y * 0.3;
+            let line = 38.4 * zoom as f32 / 100.;
+            let slack = if head { 70. } else { line + 6. };
+            assert!(n > 197 || off < slack, "{size} {zoom} {n} {off}");
+            assert!(head || off > -40., "{size} {zoom} {n} {off}");
+        }
+    }
+    let kept = lib.db.query_row(
+        "SELECT anchor,shift,progress FROM books WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    );
+    assert_eq!(kept.unwrap(), (4000, 3., 0.2));
+}
+
+#[test]
+fn visits_leave_the_saved_place_and_the_shelf_alone() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut ids = vec![];
+    for title in ["Older Book", "Newer Book"] {
+        let path = home.path().join(format!("{title}.fb2"));
+        let body = (0..260)
+            .map(|n| format!("<p>Row {n} of the {title} by the river.</p>"))
+            .collect::<String>();
+        fs::write(
+            &path,
+            STORY
+                .replace("Quiet Garden", title)
+                .replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+        )
+        .unwrap();
+        let id = lib.import(&path).unwrap();
+        lib.update(id, Change::Open).unwrap();
+        lib.update(id, Change::Position(7000, -4.5, 0.75)).unwrap();
+        ids.push(id);
+    }
+    let metas: Vec<_> = lib
+        .books
+        .iter()
+        .map(|b| b.dir.join("metadata.db"))
+        .collect();
+    let order: Vec<_> = lib.books.iter().map(|b| b.id).collect();
+    assert_eq!(order, [ids[1], ids[0]]);
+    let rows = |lib: &Library| {
+        let query = "SELECT title,anchor,shift,progress,opened FROM books ORDER BY title DESC";
+        let read = |db: &Connection| {
+            db.prepare(query)
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, Option<f64>>(3)?,
+                        r.get::<_, f64>(4)?,
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let mut all = read(&lib.db);
+        for meta in &metas {
+            all.extend(read(&Connection::open(meta).unwrap()));
+        }
+        all
+    };
+    let before = rows(&lib);
+    assert_eq!(before.len(), 4);
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Bold",
+        "Regular",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut window = eframe::Frame::_new_kittest();
+    let mut frame = |app: &mut App, width: f32, close: bool, events: Vec<Event>| {
+        std::thread::sleep(Duration::from_millis(4));
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        if close {
+            let root = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            root.events.push(ViewportEvent::Close);
+        }
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut window));
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.y)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let wheel = |lines: f32, modifiers| Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., -lines),
+        modifiers,
+    };
+    let key = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    for close in [false, true] {
+        let lib = app.lib.as_ref().unwrap();
+        app.reader = Some(Reader::new(lib, ids[0], Some(1200)).unwrap());
+        for _ in 0..60 {
+            frame(&mut app, 1180., false, vec![]);
+        }
+        for (width, events) in [
+            (1180., vec![wheel(1., Modifiers::NONE)]),
+            (1180., vec![wheel(1., Modifiers::NONE)]),
+            (1180., vec![wheel(1., Modifiers::CTRL)]),
+            (900., vec![]),
+            (900., key(Key::ArrowUp)),
+            (900., vec![wheel(-1., Modifiers::CTRL)]),
+            (1180., key(Key::PageDown)),
+        ]
+        .into_iter()
+        .skip(if close { 5 } else { 0 })
+        {
+            frame(&mut app, width, false, events);
+            for _ in 0..90 {
+                frame(&mut app, width, false, vec![]);
+            }
+            assert_eq!(rows(app.lib.as_ref().unwrap()), before);
+        }
+        let shown = frame(&mut app, 1180., false, vec![]);
+        assert!(shown.iter().any(|t| t.0 == "Back to 75%"));
+        if close {
+            frame(&mut app, 1180., true, vec![]);
+            app.on_exit(None);
+        } else {
+            frame(&mut app, 1180., false, key(Key::Escape));
+            assert!(app.reader.is_none() && app.error.is_empty());
+        }
+        let lib = app.lib.as_ref().unwrap();
+        assert_eq!(rows(lib), before, "close {close}");
+        let now: Vec<_> = lib.books.iter().map(|b| (b.id, b.progress)).collect();
+        assert_eq!(now, [(ids[1], Some(0.75)), (ids[0], Some(0.75))]);
+    }
+}
+
+#[test]
+fn returning_from_a_visit_restores_the_exact_place() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..500)
+        .map(|n| format!("<p>Row {n} holds a quiet garden by the river.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let plain = (0..500).fold("Chapter One\n".to_owned(), |text, n| {
+        text + &format!("Row {n} holds a quiet garden by the river.\n")
+    });
+    let at = |n: usize| plain.find(&format!("Row {n} ")).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let width = std::cell::Cell::new(900.);
+    let failures = std::cell::Cell::new(0);
+    let frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width.get(), 700.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let shown = reader.show(ui, lib, &mut Appearance::default(), true, true, false);
+                failures.set(failures.get() + usize::from(shown.is_err()));
+            });
+        });
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+        (texts, delay)
+    };
+    let settle = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        frame(reader, lib, events);
+        let began = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(3));
+            let (texts, delay) = frame(reader, lib, vec![]);
+            if delay > Duration::from_secs(1) && began.elapsed() > Duration::from_millis(60) {
+                return texts;
+            }
+            assert!(began.elapsed() < Duration::from_secs(8));
+        }
+    };
+    let key = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let wheel = |lines: f32| {
+        vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0., -lines),
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    let press = |pos: Pos2| {
+        [true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        })
+    };
+    let rows = |texts: &[(String, Rect)]| {
+        texts
+            .iter()
+            .filter(|t| t.0.starts_with("Row "))
+            .map(|t| (t.0.clone(), t.1.top()))
+            .collect::<Vec<_>>()
+    };
+    let pill = |texts: &[(String, Rect)]| {
+        texts
+            .iter()
+            .find(|t| t.0.starts_with("Back to "))
+            .map(|t| (t.0.clone(), t.1.center()))
+    };
+    let saved = |lib: &Library| {
+        let read = |db: &Connection| {
+            db.query_row("SELECT anchor,shift,progress,opened FROM books", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })
+            .unwrap()
+        };
+        let kept = read(&lib.db);
+        assert_eq!(kept, read(&Connection::open(&meta).unwrap()));
+        kept
+    };
+    lib.update(id, Change::Position(at(300), 7., 0.6)).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    settle(&mut reader, &mut lib, vec![]);
+    let place = settle(&mut reader, &mut lib, wheel(2.));
+    let old = saved(&lib);
+    assert!(old.0 > at(300) as i64 && pill(&place).is_none());
+    let label = format!("Back to {:.0}%", (old.2 * 100.).round());
+    let mut reader = Reader::new(&lib, id, Some(at(80))).unwrap();
+    let landed = settle(&mut reader, &mut lib, vec![]);
+    assert!(rows(&landed).iter().any(|r| r.0.starts_with("Row 80 ")));
+    assert_eq!(pill(&landed).unwrap().0, label);
+    for (step, adopted) in [(3, false), (1, true)] {
+        for _ in 1..step {
+            frame(&mut reader, &mut lib, key(Key::PageDown));
+        }
+        settle(&mut reader, &mut lib, key(Key::PageDown));
+        let now = saved(&lib);
+        assert_eq!(now != old, adopted);
+        assert_eq!((now.3 > old.3, now.0 < old.0), (adopted, adopted));
+    }
+    let opened = saved(&lib).3;
+    let away = settle(&mut reader, &mut lib, wheel(1.));
+    assert_eq!(saved(&lib).3, opened);
+    let (name, middle) = pill(&away).unwrap();
+    assert_eq!(name, label);
+    frame(&mut reader, &mut lib, vec![Event::PointerMoved(middle)]);
+    let returned = settle(&mut reader, &mut lib, press(middle).to_vec());
+    assert_eq!(rows(&returned), rows(&place));
+    assert!(pill(&returned).is_none());
+    let now = saved(&lib);
+    assert_eq!((now.0, now.1, now.2, now.3), (old.0, old.1, old.2, opened));
+    assert!(reader.think.is_none() && reader.bar.is_none());
+    let shown = settle(&mut reader, &mut lib, key(Key::PageDown));
+    assert!(saved(&lib).0 > old.0 && pill(&shown).is_none());
+    let place = rows(&shown);
+    let old = saved(&lib);
+    let mut reader = Reader::new(&lib, id, Some(at(400))).unwrap();
+    let landed = settle(&mut reader, &mut lib, wheel(1.));
+    assert_eq!(saved(&lib), old);
+    let top = rows(&landed)[1].0.clone();
+    for size in [1300., 700., 900.] {
+        width.set(size);
+        let shown = settle(&mut reader, &mut lib, vec![]);
+        assert!(rows(&shown)[..3].iter().any(|r| r.0 == top), "{size}");
+        assert_eq!(saved(&lib), old);
+    }
+    assert_eq!(rows(&settle(&mut reader, &mut lib, vec![])), rows(&landed));
+    let shown = settle(&mut reader, &mut lib, vec![]);
+    let middle = pill(&shown).unwrap().1;
+    frame(&mut reader, &mut lib, vec![Event::PointerMoved(middle)]);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(420) {
+        frame(&mut reader, &mut lib, press(middle).to_vec());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let nearly = rows(&frame(&mut reader, &mut lib, vec![]).0);
+    assert!(nearly.iter().any(|r| place.iter().any(|p| p.0 == r.0)));
+    assert_eq!(rows(&settle(&mut reader, &mut lib, vec![])), place);
+    let now = saved(&lib);
+    assert_eq!((now.0, now.1, now.2), (old.0, old.1, old.2));
+    assert!(now.3 > old.3);
+}
+
+#[test]
+fn reading_on_from_a_visit_saves_again_at_the_right_moment() {
+    let scene = |part: usize| {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        let body = (0..500)
+            .map(|n| format!("<p>Row {n} holds a quiet garden by the river.</p>"))
+            .collect::<String>();
+        fs::write(
+            &path,
+            STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+        )
+        .unwrap();
+        let plain = (0..500).fold("Chapter One\n".to_owned(), |text, n| {
+            text + &format!("Row {n} holds a quiet garden by the river.\n")
+        });
+        let at = |n: usize| plain.find(&format!("Row {n} ")).unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let id = lib.import(&path).unwrap();
+        let meta = lib.books[0].dir.join("metadata.db");
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in [
+            "Regular",
+            "Italic",
+            "Bold",
+            "BoldItalic",
+            "SemiBold",
+            "Medium",
+        ] {
+            fonts.families.insert(
+                FontFamily::Name(name.into()),
+                fonts.families[&FontFamily::Proportional].clone(),
+            );
+        }
+        ctx.set_fonts(fonts);
+        let width = std::cell::Cell::new(900.);
+        let failures = std::cell::Cell::new(0);
+        let frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width.get(), 700.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let shown = reader.show(ui, lib, &mut Appearance::default(), true, true, false);
+                    failures.set(failures.get() + usize::from(shown.is_err()));
+                });
+            });
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+            (texts, delay)
+        };
+        let settle = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+            frame(reader, lib, events);
+            let began = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(3));
+                let (texts, delay) = frame(reader, lib, vec![]);
+                if delay > Duration::from_secs(1) && began.elapsed() > Duration::from_millis(60) {
+                    return texts;
+                }
+                assert!(began.elapsed() < Duration::from_secs(8));
+            }
+        };
+        let key = |key| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .to_vec()
+        };
+        let wheel = |lines: f32| {
+            vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0., -lines),
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let rows = |texts: &[(String, Rect)]| {
+            texts
+                .iter()
+                .filter(|t| t.0.starts_with("Row "))
+                .map(|t| (t.0.clone(), t.1.top()))
+                .collect::<Vec<_>>()
+        };
+        let pill = |texts: &[(String, Rect)]| {
+            texts
+                .iter()
+                .find(|t| t.0.starts_with("Back to "))
+                .map(|t| (t.0.clone(), t.1.center()))
+        };
+        let saved = |lib: &Library| {
+            let read = |db: &Connection| {
+                db.query_row("SELECT anchor,shift,progress,opened FROM books", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, f64>(3)?,
+                    ))
+                })
+                .unwrap()
+            };
+            let kept = read(&lib.db);
+            assert_eq!(kept, read(&Connection::open(&meta).unwrap()));
+            kept
+        };
+        if part == 0 {
+            lib.update(id, Change::Position(at(300), 7., 0.6)).unwrap();
+            let mut reader = Reader::open(&mut lib, id).unwrap();
+            settle(&mut reader, &mut lib, wheel(1.));
+            let old = saved(&lib);
+            let head = plain[..old.0 as usize].rfind("Row ").unwrap();
+            let number: usize = plain[head + 4..]
+                .split(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut reader = Reader::new(&lib, id, Some(at(number - 6))).unwrap();
+            let mut shown = settle(&mut reader, &mut lib, vec![]);
+            assert!(
+                rows(&shown)
+                    .iter()
+                    .any(|r| r.0.starts_with(&format!("Row {number} ")))
+            );
+            let mut passed = false;
+            let mut waited = false;
+            while !passed {
+                shown = settle(&mut reader, &mut lib, wheel(2.));
+                let first = rows(&shown)
+                    .iter()
+                    .find(|r| r.1 >= 0.)
+                    .map(|r| r.0.split(' ').nth(1).unwrap().parse::<usize>().unwrap())
+                    .unwrap();
+                if first < number + 5 {
+                    waited |= first > number;
+                    assert_eq!(saved(&lib), old);
+                } else if first > number + 7 {
+                    passed = true;
+                    assert!(saved(&lib).0 > old.0 && saved(&lib).3 > old.3);
+                    assert!(pill(&shown).is_none());
+                }
+            }
+            assert!(waited);
+        } else if part == 1 {
+            for (ahead, held) in [(28, true), (8, false)] {
+                lib.update(id, Change::Position(at(100), -5., 0.2)).unwrap();
+                let old = saved(&lib);
+                let mut reader = Reader::new(&lib, id, Some(at(100 + ahead))).unwrap();
+                let landed = settle(&mut reader, &mut lib, vec![]);
+                assert_eq!(pill(&landed).is_some(), held);
+                let shown = settle(&mut reader, &mut lib, key(Key::PageDown));
+                assert_eq!((saved(&lib) == old, pill(&shown).is_some()), (held, held));
+            }
+            lib.update(id, Change::Position(0, -72., 0.)).unwrap();
+            let old = saved(&lib);
+            let mut reader = Reader::new(&lib, id, Some(at(300))).unwrap();
+            let landed = settle(&mut reader, &mut lib, vec![]);
+            assert_eq!(pill(&landed).unwrap().0, "Back to 0%");
+            let shown = settle(&mut reader, &mut lib, key(Key::Home));
+            assert!(saved(&lib).3 > old.3 && pill(&shown).is_none());
+            let shown = settle(&mut reader, &mut lib, key(Key::End));
+            assert!(saved(&lib).2 > 0.99 && pill(&shown).is_none());
+        } else {
+            lib.update(id, Change::Position(at(20), -5., 0.1)).unwrap();
+            let old = saved(&lib);
+            let mut reader = Reader::new(&lib, id, Some(at(300))).unwrap();
+            settle(&mut reader, &mut lib, vec![]);
+            let hidden = meta.with_extension("away");
+            fs::rename(&meta, &hidden).unwrap();
+            assert_eq!(failures.get(), 0);
+            for _ in 0..5 {
+                frame(&mut reader, &mut lib, key(Key::PageDown));
+            }
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_millis(1500) {
+                std::thread::sleep(Duration::from_millis(5));
+                frame(&mut reader, &mut lib, vec![]);
+            }
+            assert_eq!(failures.get(), 1);
+            fs::rename(&hidden, &meta).unwrap();
+            assert_eq!(saved(&lib), old);
+        }
+    };
+    std::thread::scope(|threads| {
+        for part in 0..3 {
+            threads.spawn(move || scene(part));
+        }
+    });
+}
+
+#[test]
+fn return_pill_never_touches_the_text() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..200)
+        .map(|n| {
+            format!(
+                "<p>Row {n} holds a quiet garden beside the river and wraps in a narrow column.</p>"
+            )
+        })
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Position(14_000, -5., 1.)).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Regular", "Italic", "Bold", "BoldItalic", "Medium"] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    fonts.font_data.insert(
+        "Inter".into(),
+        FontData::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/Inter-600.ttf"))).into(),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("SemiBold".into()), vec!["Inter".into()]);
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let mut kinds = [0; 2];
+    for ratio in [1f32, 1.25, 1.5, 1.75] {
+        for width in [520f32, 760., 1040., 1180., 1300., 1600., 2560.] {
+            for margin in [-1, 2, 5, 8, 9, 10, 12, 20, 35] {
+                let mut look = Appearance {
+                    margins: [margin, margin],
+                    ..Appearance::default()
+                };
+                let mut reader = Reader::new(&lib, id, Some(3000)).unwrap();
+                reader.dictionary.enabled = false;
+                let mut frame = |reader: &mut Reader, events: Vec<Event>| {
+                    time.set(time.get() + 0.3);
+                    let mut input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 700.))),
+                        time: Some(time.get()),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(ratio);
+                    ctx.run(input, |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            reader
+                                .show(ui, &mut lib, &mut look, true, false, false)
+                                .unwrap();
+                        });
+                    })
+                };
+                frame(&mut reader, vec![]);
+                let out = frame(&mut reader, vec![]);
+                let case = format!("{ratio} {width} {margin}");
+                let mut column = f32::MAX;
+                let mut percent = Rect::NOTHING;
+                let mut words = Rect::NOTHING;
+                let mut place = Rect::NOTHING;
+                let mut points = 0.;
+                for s in &out.shapes {
+                    match &s.shape {
+                        Shape::Text(t) if t.galley.text().starts_with("Row ") => {
+                            column = column.min(t.pos.x);
+                        }
+                        Shape::Text(t) if t.galley.text() == "Back to 100%" => {
+                            words = Rect::from_min_size(t.pos, t.galley.size());
+                            points = t.galley.job.sections[0].format.font_id.size;
+                        }
+                        Shape::Text(t) if t.galley.text().ends_with('%') => {
+                            percent = Rect::from_min_size(t.pos, t.galley.size());
+                        }
+                        Shape::Rect(r) if r.corner_radius.nw == 10 => place = r.rect,
+                        _ => {}
+                    }
+                }
+                assert!(place.contains_rect(words.shrink(1.)), "{case} {place:?}");
+                assert!(points != 14. || words.width() <= column - 19.5, "{case}");
+                let full = words.width() * 17. / points + 10.;
+                assert!(points == 17. || full > column - 20., "{case} {points}");
+                assert!(place.left() >= 0. && place.right() <= width, "{case}");
+                assert!(
+                    place.bottom() <= 700. && !place.intersects(percent),
+                    "{case}"
+                );
+                if place.bottom() < percent.top() + 1. {
+                    kinds[0] += 1;
+                    assert!(place.right() <= column - 5., "{case} {place:?} {column}");
+                } else {
+                    kinds[1] += 1;
+                    assert!(
+                        place.top() >= 644. && place.left() > percent.right(),
+                        "{case}"
+                    );
+                }
+                assert!(
+                    out.viewport_output[&ViewportId::ROOT].repaint_delay > Duration::from_secs(60)
+                );
+                frame(&mut reader, vec![Event::PointerMoved(place.center())]);
+                for events in [
+                    vec![Event::PointerButton {
+                        pos: place.center(),
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    vec![Event::PointerMoved(pos2(width / 2., 300.))],
+                    vec![Event::PointerButton {
+                        pos: pos2(width / 2., 300.),
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                ] {
+                    frame(&mut reader, events);
+                }
+                let copied = frame(&mut reader, vec![Event::Copy]);
+                assert!(copied.platform_output.commands.is_empty(), "{case}");
+                assert!(reader.bar.is_none());
+            }
+        }
+    }
+    assert!(kinds[0] > 40 && kinds[1] > 40, "{kinds:?}");
+}
+
+#[test]
+fn quick_second_clicks_on_the_bar_do_not_reach_the_page() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..60)
+        .map(|n| format!("<p>Row {n} garden river water light house time every garden river.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let mut frame = |reader: &mut Reader, events: Vec<Event>| {
+        time.set(time.get() + 0.02);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, &mut lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let button = |pos, pressed| {
+        vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    let page = frame(&mut reader, vec![]);
+    let mut names = vec!["Copy", "Add Thought", "Keep"];
+    for n in [1, 4, 7, 10, 13] {
+        let Some(&name) = names.last() else { break };
+        let line = format!("Row {n} ");
+        let word = page
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with(&line) => {
+                    let row = &t.galley.rows[0];
+                    let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
+                    Some(left + vec2(row.x_offset(9), 0.))
+                }
+                _ => None,
+            })
+            .unwrap();
+        time.set(time.get() + 1.);
+        frame(&mut reader, vec![Event::PointerMoved(word)]);
+        for pressed in [true, false, true, false] {
+            frame(&mut reader, button(word, pressed));
+        }
+        let shown = frame(&mut reader, vec![]);
+        assert!(reader.bar.is_some());
+        let at = shown
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        time.set(time.get() + 1.);
+        frame(&mut reader, vec![Event::PointerMoved(at)]);
+        let began = Instant::now();
+        let lock = (name != "Copy").then(|| {
+            let other = Connection::open(root.path().join("library.db")).unwrap();
+            other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                let freed = Instant::now();
+                drop(other);
+                freed
+            })
+        });
+        let mut copied = 0;
+        for pressed in [true, false, true, false] {
+            let out = frame(&mut reader, button(at, pressed));
+            copied += out.platform_output.commands.len();
+        }
+        let since = lock.map_or(began, |lock| lock.join().unwrap());
+        let late = since.elapsed() > Duration::from_millis(480);
+        frame(&mut reader, vec![]);
+        let think = reader.think.take().is_some();
+        if late {
+            continue;
+        }
+        names.pop();
+        assert!(reader.bar.is_none(), "{name}");
+        assert_eq!(copied, usize::from(name == "Copy"));
+        assert_eq!(think, name == "Add Thought");
+        assert!(reader.dictionary.word.is_empty());
+        std::thread::sleep(Duration::from_millis(520));
+        frame(&mut reader, vec![Event::PointerMoved(at + vec2(1., 0.))]);
+        assert!(!reader.dictionary.word.is_empty(), "{name}");
+    }
+    assert!(names.is_empty(), "{names:?}");
+}
+
+#[test]
+fn passage_travels_from_the_page_to_the_library_and_back() {
+    use eframe::App as _;
+    type Texts = Vec<(String, Rect)>;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let line = |n: usize| format!("Garden {n:02} grows slowly beside the wall and the well.");
+    let body: String = (0..90).map(|n| format!("<p>{}</p>", line(n))).collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let folder = fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let late = "SELECT strftime('%H%M%S','now','localtime')>='235950'";
+    if lib.db.query_row(late, [], |r| r.get(0)).unwrap() {
+        std::thread::sleep(Duration::from_secs(12));
+    }
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>, ready: &dyn Fn(&App, &Texts) -> bool| {
+        let begun = Instant::now();
+        let mut events = Some(events);
+        loop {
+            std::thread::sleep(Duration::from_millis(4));
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                focused: true,
+                events: events.take().unwrap_or_default(),
+                ..Default::default()
+            };
+            let texts: Texts = ctx
+                .run(input, |ctx| app.update(ctx, &mut frame))
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some((
+                        t.galley.text().trim().to_owned(),
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .filter(|(_, r)| r.top() > -40. && r.top() < 790.)
+                .collect();
+            assert!(app.error.is_empty(), "{}", app.error);
+            if ready(app, &texts) {
+                return texts;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(10), "{texts:?}");
+        }
+    };
+    let find = |texts: &Texts, name: &str| texts.iter().find(|t| t.0 == name).map(|t| t.1);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let place = |app: &App| {
+        let lib = app.lib.as_ref().unwrap();
+        lib.db
+            .query_row("SELECT anchor,shift,progress FROM books", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                ))
+            })
+            .unwrap()
+    };
+    let stored = || {
+        let volume = Connection::open(folder.join("metadata.db")).unwrap();
+        let mut rows = volume
+            .prepare("SELECT words,thoughts FROM passages ORDER BY start")
+            .unwrap();
+        rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    run(&mut app, vec![], &|_, _| true);
+    run(&mut app, key(Key::ArrowDown), &|_, _| true);
+    run(&mut app, key(Key::Enter), &|_, t| {
+        find(t, &line(3)).is_some()
+    });
+    app.reader.as_mut().unwrap().opened -= Duration::from_secs(1);
+    for (n, first, last) in [(3, 2., 0.55), (5, 200., 0.8)] {
+        let texts = run(&mut app, vec![], &|_, t| find(t, &line(n)).is_some());
+        let area = find(&texts, &line(n)).unwrap();
+        let from = pos2(area.left() + first, area.center().y);
+        let to = pos2(area.left() + area.width() * last, area.center().y);
+        for event in [
+            Event::PointerMoved(from),
+            button(from, true),
+            Event::PointerMoved(to),
+            button(to, false),
+        ] {
+            run(&mut app, vec![event], &|_, _| true);
+        }
+        let texts = run(&mut app, vec![], &|_, t| find(t, "Keep").is_some());
+        if n == 3 {
+            let at = find(&texts, "Keep").unwrap().center();
+            run(&mut app, vec![Event::PointerMoved(at)], &|_, _| true);
+            run(&mut app, vec![button(at, true)], &|_, _| true);
+            run(&mut app, vec![button(at, false)], &|_, t| {
+                find(t, "Keep").is_none()
+            });
+            assert!(app.reader.is_some() && app.note.is_none());
+        } else {
+            let mut events = key(Key::N);
+            events.insert(1, Event::Text("n".into()));
+            run(&mut app, events, &|_, t| {
+                find(t, "Add a thought…").is_some()
+            });
+            let typed = vec![Event::Text("First view".into())];
+            run(&mut app, typed, &|_, t| find(t, "First view").is_some());
+            run(&mut app, key(Key::Escape), &|app, _| app.note.is_none());
+            assert!(app.reader.is_some());
+        }
+    }
+    let rows = stored();
+    assert_eq!(rows.len(), 2);
+    for (row, n) in rows.iter().zip([3, 5]) {
+        let line = line(n);
+        let at = line.find(&row.0).unwrap();
+        assert_eq!(at == 0, n == 3, "{row:?}");
+        assert!(at == 0 || line.as_bytes()[at - 1] == b' ', "{row:?}");
+        let next = line.as_bytes()[at + row.0.len()];
+        assert!(row.0.len() > 15 && !next.is_ascii_alphanumeric());
+    }
+    assert_eq!(rows[0].1, "[]");
+    assert_eq!(rows[1].1, format!("[[{today},\"First view\"]]"));
+
+    for _ in 0..3 {
+        run(&mut app, key(Key::PageDown), &|_, _| true);
+    }
+    let top = |texts: &Texts| {
+        texts
+            .iter()
+            .filter(|t| t.0.contains("grows slowly") && t.1.top() > 0.)
+            .map(|t| (t.0.clone(), t.1.top()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    };
+    let texts = run(&mut app, vec![], &|_, t| {
+        find(t, &line(3)).is_none() && top(t).is_some()
+    });
+    let resting = top(&texts).unwrap();
+    run(&mut app, vec![], &|app, _| {
+        place(app).2.is_some_and(|p| p > 0.05)
+    });
+    let texts = run(&mut app, key(Key::Escape), &|_, t| {
+        find(t, "Library").is_some() && find(t, "Notebook").is_some()
+    });
+    assert!(app.reader.is_none() && find(&texts, "From Your Notebook").is_none());
+    let saved = place(&app);
+
+    let lib = app.lib.as_mut().unwrap();
+    let mut list = lib.books[0].passages.clone();
+    list[0].kept = today - 7;
+    lib.update(id, Change::Passages(list)).unwrap();
+    let mut click = |app: &mut App, name: &str, ready: &dyn Fn(&App, &Texts) -> bool| {
+        for (label, sent) in [("Esc", Key::Escape), ("Down", Key::ArrowDown)] {
+            if name == label {
+                return run(app, key(sent), ready);
+            }
+        }
+        let texts = run(app, vec![], &|app, t| {
+            find(t, name).is_some() && app.fade.is_empty()
+        });
+        let at = find(&texts, name).unwrap().center();
+        run(app, vec![Event::PointerMoved(at)], &|_, _| true);
+        for (_, shown) in app.shown.values_mut() {
+            *shown -= Duration::from_secs(1);
+        }
+        run(app, vec![button(at, true)], &|_, _| true);
+        let texts = run(app, vec![button(at, false)], ready);
+        if let Some(reader) = &mut app.reader {
+            reader.opened -= Duration::from_secs(1);
+        }
+        texts
+    };
+    let [first, second] = [&rows[0].0, &rows[1].0];
+    click(&mut app, first, &|_, t| {
+        find(t, "What do you think now?").is_some()
+    });
+    app.note.as_mut().unwrap().thoughts[0].1 = "Second view".into();
+    let texts = click(&mut app, "Open in Book", &|_, t| {
+        find(t, &line(3)).is_some_and(|r| r.top() > 40. && r.bottom() < 740.)
+    });
+    assert!(find(&texts, "What do you think now?").is_none() && app.note.is_none());
+    assert_eq!(stored()[0].1, format!("[[{today},\"Second view\"]]"));
+    assert_eq!(place(&app), saved);
+    let back = format!("Back to {:.0}%", (saved.2.unwrap() * 100.).round());
+    let texts = click(&mut app, &back, &|_, t| top(t).as_ref() == Some(&resting));
+    assert!(find(&texts, &line(3)).is_none());
+    click(&mut app, "Esc", &|app, _| app.reader.is_none());
+    assert_eq!(place(&app), saved);
+
+    let texts = click(&mut app, "Notebook", &|_, t| find(t, second).is_some());
+    let heights = [first, "Second view", second, "First view"].map(|name| {
+        let row = find(&texts, name);
+        row.unwrap_or_else(|| panic!("{name}: {texts:?}")).top()
+    });
+    assert!(heights.is_sorted(), "{heights:?}");
+    let texts = click(&mut app, second, &|_, t| {
+        find(t, &line(5)).is_some_and(|r| r.top() > 40. && r.bottom() < 740.)
+    });
+    let before = find(&texts, &line(5)).unwrap().top();
+    let since = Instant::now();
+    click(&mut app, "Down", &|_, t| {
+        find(t, &line(5)).is_some_and(|r| r.top() < before)
+            && since.elapsed() > Duration::from_millis(600)
+    });
+    click(&mut app, "Esc", &|app, t| {
+        app.reader.is_none() && find(t, second).is_some()
+    });
+    assert_eq!(place(&app), saved);
+    click(&mut app, second, &|app, t| {
+        app.reader.is_some() && find(t, &line(5)).is_some()
+    });
+    click(&mut app, &line(5), &|_, t| find(t, "First view").is_some());
+    click(&mut app, "Remove Passage…", &|_, t| {
+        find(t, "Remove this passage?").is_some()
+    });
+    assert_eq!(stored().len(), 2);
+    click(&mut app, "Remove", &|app, _| app.note.is_none());
+    let left = stored();
+    assert_eq!(left.len(), 1);
+    assert_eq!(&left[0].0, first);
+    click(&mut app, "Esc", &|app, t| {
+        app.reader.is_none() && find(t, first).is_some() && find(t, second).is_none()
+    });
+    click(&mut app, "Library", &|app, t| {
+        app.notebook.is_none() && find(t, "Last Read").is_some()
+    });
+    assert_eq!(place(&app), saved);
+    click(&mut app, "Quiet Garden", &|_, t| {
+        top(t).as_ref() == Some(&resting)
+    });
+    assert_eq!(place(&app), saved);
+}
+
+#[test]
+fn fast_drag_keeps_everything_up_to_the_release() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let words = "Slow roots drink the patient rain and hold the hill together.";
+    fs::write(
+        &path,
+        STORY.replace("First &amp; <emphasis>last</emphasis>.", words),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = |events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, &mut lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let area = frame(vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == words => {
+                Some(t.galley.rect.translate(t.pos.to_vec2()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let [from, to] = [area.left() + 1., area.right() + 40.].map(|x| pos2(x, area.center().y));
+    frame(vec![Event::PointerMoved(from), button(from, true)]);
+    frame(vec![Event::PointerMoved(to), button(to, false)]);
+    frame(vec![Event::Key {
+        key: Key::H,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    let kept: Vec<_> = lib.books[0].passages.iter().map(|p| &p.words).collect();
+    assert_eq!(kept, [words]);
+}
+
+#[test]
+fn one_damaged_copy_never_costs_passages_or_books() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let kept: Vec<_> = (0..6)
+        .map(|i| Passage {
+            start: i * 10,
+            stop: i * 10 + 5,
+            words: format!("{i} words by the river ").repeat(if i == 3 { 230 } else { 100 }),
+            thoughts: vec![(20000, format!("{i} thought ").repeat(60))],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        })
+        .collect();
+    lib.update(id, Change::Passages(kept.clone())).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    drop(lib);
+    let files = [root.path().join("library.db"), meta];
+    let good = files.each_ref().map(|file| fs::read(file).unwrap());
+    let thoughts = |file: &PathBuf| -> Vec<String> {
+        Connection::open(file)
+            .unwrap()
+            .prepare("SELECT thoughts FROM passages ORDER BY start")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let expected = thoughts(&files[0]);
+    for (n, file) in files.iter().enumerate() {
+        let word = good[n].windows(9).position(|w| w == b"3 thought").unwrap();
+        let pages = good[n].len() / 4096;
+        for page in 0..=pages {
+            let mut bad = good[n].clone();
+            if page == pages {
+                bad[word] ^= 0x80;
+            } else {
+                let fill = if page % 2 == 0 { 0 } else { 65 };
+                bad[page * 4096..(page + 1) * 4096].fill(fill);
+            }
+            fs::write(file, &bad).unwrap();
+            let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+            assert!(lib.books[0].passages == kept, "{page} {file:?}");
+            let list = lib.books[0].passages.clone();
+            let saved = lib.update(id, Change::Passages(list));
+            if let Some(damaged) = lib.recovered.take() {
+                fs::remove_file(damaged).unwrap();
+            }
+            drop(lib);
+            if (n, page) == (0, 1) {
+                assert!(saved.is_err() && fs::read(&files[1]).unwrap() == good[1]);
+                fs::write(file, &good[n]).unwrap();
+                continue;
+            }
+            saved.unwrap();
+            for file in &files {
+                assert_eq!(thoughts(file), expected, "{page}");
+            }
+            for (file, bytes) in files.iter().zip(&good) {
+                fs::write(file, bytes).unwrap();
+            }
+        }
+    }
+    for file in &files {
+        Connection::open(file)
+            .unwrap()
+            .execute_batch(
+                "UPDATE passages SET stop='x' WHERE start=10;
+                UPDATE passages SET words=x'ff' WHERE start=20;
+                UPDATE passages SET start=-1 WHERE start=30;",
+            )
+            .unwrap();
+    }
+    let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    let starts: Vec<_> = lib.books[0].passages.iter().map(|p| p.start).collect();
+    assert_eq!(starts, [0, 40, 50]);
+}
+
+#[test]
+fn passages_missing_from_one_file_return_from_the_other() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let passage = |start: usize, thoughts: &[&str]| Passage {
+        start,
+        stop: start + 5,
+        words: format!("At {start}"),
+        thoughts: thoughts.iter().map(|t| (20000, t.to_string())).collect(),
+        kept: 20000,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage(3, &["Early"])]))
+        .unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    drop(lib);
+    let files = [root.path().join("library.db"), meta];
+    let older = files.each_ref().map(|file| fs::read(file).unwrap());
+    let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    let newer = vec![passage(3, &["Early", "Late"]), passage(12, &["Second"])];
+    lib.update(id, Change::Passages(newer.clone())).unwrap();
+    drop(lib);
+    let latest = files.each_ref().map(|file| fs::read(file).unwrap());
+    for (n, other) in [(0, 1), (1, 0)] {
+        for damage in ["older", "without passages"] {
+            if damage == "older" {
+                fs::write(&files[n], &older[n]).unwrap();
+            } else {
+                Connection::open(&files[n])
+                    .unwrap()
+                    .execute_batch("DROP TABLE passages")
+                    .unwrap();
+            }
+            let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+            assert_eq!(lib.books[0].passages, newer, "{damage} {n}");
+            drop(lib);
+            fs::remove_file(&files[other]).unwrap();
+            let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+            assert_eq!(
+                lib.books[0].passages, newer,
+                "{damage} {n}, other file lost"
+            );
+            drop(lib);
+            for (file, bytes) in files.iter().zip(&latest) {
+                fs::write(file, bytes).unwrap();
+            }
+        }
+    }
+    let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    lib.update(id, Change::Passages(vec![])).unwrap();
+    drop(lib);
+    for file in &files {
+        fs::remove_file(file).unwrap();
+        let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+        assert!(lib.books[0].passages.is_empty());
+    }
+}
+
+#[test]
+fn reading_on_from_a_visit_is_saved_on_every_way_out() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..500)
+        .map(|n| format!("<p>Row {n} holds a quiet garden by the river.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    let away = meta.with_extension("away");
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let frame = |reader: &mut Reader, lib: &mut Library, width: f32, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 700.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut failed = false;
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let shown = reader.show(ui, lib, &mut Appearance::default(), true, true, false);
+                failed |= shown.is_err();
+            });
+        });
+        failed
+    };
+    fs::write(&path, STORY).unwrap();
+    let other = lib.import(&path).unwrap();
+    let place = |lib: &Library| -> (i64, f64) {
+        lib.db
+            .query_row("SELECT anchor,progress FROM books WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    };
+    for (pages, way) in [
+        (6, "at once"),
+        (6, "resized"),
+        (6, "reconnected"),
+        (6, "disconnected"),
+        (1, "at once"),
+    ] {
+        lib.update(id, Change::Position(1000, -5., 0.05)).unwrap();
+        lib.update(other, Change::Open).unwrap();
+        let old = place(&lib);
+        let mut reader = Reader::new(&lib, id, Some(9000)).unwrap();
+        frame(&mut reader, &mut lib, 900., vec![]);
+        let lost = way.ends_with("connected");
+        if lost {
+            fs::rename(&meta, &away).unwrap();
+        }
+        for _ in 0..pages {
+            let events = [true, false].map(|pressed| Event::Key {
+                key: Key::PageDown,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            frame(&mut reader, &mut lib, 900., events.to_vec());
+        }
+        if way == "resized" {
+            frame(&mut reader, &mut lib, 700., vec![]);
+        }
+        let began = Instant::now();
+        while lost && !frame(&mut reader, &mut lib, 900., vec![]) {
+            assert!(began.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if way == "disconnected" {
+            assert!(reader.save(&mut lib).is_err());
+        }
+        if lost {
+            fs::rename(&away, &meta).unwrap();
+        }
+        reader.save(&mut lib).unwrap();
+        assert_eq!(place(&lib).0 > 9000, pages > 1, "{way}");
+        assert_eq!(place(&lib) == old, pages == 1, "{way}");
+        assert_eq!(lib.books[0].id == id, pages > 1, "{way}");
+    }
+}
+
+#[test]
+fn saves_never_delete_passages_from_another_window() {
+    let homes = [tempdir().unwrap(), tempdir().unwrap()];
+    let root = tempdir().unwrap();
+    let path = homes[0].path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut first = Library::open(homes[0].path(), root.path(), None, false).unwrap();
+    let id = first.import(&path).unwrap();
+    let mut second = Library::open(homes[1].path(), root.path(), None, false).unwrap();
+    let passage = |start: usize| Passage {
+        start,
+        stop: start + 2,
+        words: format!("At {start}"),
+        thoughts: vec![(20000, "Mine".into())],
+        kept: 20000,
+        seen: 0,
+        resting: false,
+    };
+    second
+        .update(id, Change::Passages(vec![passage(12)]))
+        .unwrap();
+    first
+        .update(id, Change::Passages(vec![passage(3), passage(20)]))
+        .unwrap();
+    let meta = first.books[0].dir.join("metadata.db");
+    Connection::open(&meta)
+        .unwrap()
+        .execute(
+            "INSERT INTO passages SELECT 30,32,words,thoughts,kept,seen,resting FROM passages WHERE start=12",
+            [],
+        )
+        .unwrap();
+    first
+        .update(id, Change::Passages(vec![passage(20)]))
+        .unwrap();
+    for (file, expected) in [
+        (root.path().join("library.db"), "12,20"),
+        (meta, "12,20,30"),
+    ] {
+        let starts: String = Connection::open(&file)
+            .unwrap()
+            .query_row("SELECT group_concat(start) FROM passages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(starts, expected, "{file:?}");
+    }
+    drop((first, second));
+    let lib = Library::open(homes[0].path(), root.path(), None, true).unwrap();
+    let starts: Vec<_> = lib.books[0].passages.iter().map(|p| p.start).collect();
+    assert_eq!(starts, [12, 20, 30]);
+}
+
+#[test]
+fn failed_thoughts_are_saved_again_without_typing() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let rows = format!("{}</section>", "<p>Row</p>".repeat(60));
+    fs::write(&path, STORY.replace("</section>", &rows)).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let passage = Passage {
+        start: 12,
+        stop: 24,
+        words: "First & last".into(),
+        thoughts: vec![],
+        kept: 9000,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    let away = meta.with_extension("away");
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, close: bool, events: Vec<Event>| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        if close {
+            let port = input.viewports.entry(ViewportId::ROOT).or_default();
+            port.events.push(ViewportEvent::Close);
+        }
+        ctx.run(input, |ctx| app.update(ctx, &mut frame))
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let [escape, down] = [Key::Escape, Key::PageDown].map(|key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let due = |app: &mut App| {
+        let note = app.note.as_mut().unwrap();
+        assert!(note.typed.is_some());
+        note.typed = Instant::now().checked_sub(Duration::from_secs(1));
+        if let Some(retry) = &mut note.retry {
+            assert!(*retry > Instant::now() + Duration::from_secs(5));
+            *retry = Instant::now();
+        }
+    };
+    app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+    for _ in 0..3 {
+        run(&mut app, false, vec![]);
+    }
+    run(&mut app, false, vec![Event::Text("Slower now".into())]);
+    fs::rename(&meta, &away).unwrap();
+    due(&mut app);
+    run(&mut app, false, vec![]);
+    assert!(matches!(app.dialog, Dialog::Leave(false)));
+    run(&mut app, false, vec![escape]);
+    for _ in 0..2 {
+        assert!(matches!(app.dialog, Dialog::None) && app.error.is_empty());
+        due(&mut app);
+        run(&mut app, false, vec![]);
+    }
+    run(&mut app, true, vec![]);
+    for _ in 0..2 {
+        assert!(matches!(app.dialog, Dialog::Leave(true)));
+        due(&mut app);
+        run(&mut app, false, vec![]);
+        let retry = &mut app.note.as_mut().unwrap().retry;
+        assert!(retry.is_some_and(|t| t <= Instant::now()));
+        *retry = Some(Instant::now() + Duration::from_secs(10));
+    }
+    app.dialog = Dialog::None;
+    app.error.clear();
+    fs::rename(&away, &meta).unwrap();
+    run(&mut app, false, vec![]);
+    assert!(app.note.as_ref().unwrap().typed.is_some());
+    due(&mut app);
+    run(&mut app, false, vec![]);
+    let note = app.note.as_ref().unwrap();
+    assert!(note.typed.is_none() && note.retry.is_none());
+    let thoughts: String = Connection::open(&meta)
+        .unwrap()
+        .query_row("SELECT thoughts FROM passages", [], |r| r.get(0))
+        .unwrap();
+    assert!(thoughts.contains("Slower now"));
+    app.note = None;
+    app.reader = Some(Reader::new(app.lib.as_ref().unwrap(), id, None).unwrap());
+    run(&mut app, false, vec![]);
+    fs::rename(&meta, &away).unwrap();
+    for (event, question) in [
+        (down, "Couldn’t save your place"),
+        (Event::Text("!".into()), "Couldn’t save your thought"),
+    ] {
+        if question.ends_with("place") {
+            run(&mut app, false, vec![event]);
+            app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+        } else {
+            for _ in 0..3 {
+                run(&mut app, false, vec![]);
+            }
+            run(&mut app, false, vec![event]);
+        }
+        run(&mut app, true, vec![]);
+        assert!(matches!(app.dialog, Dialog::Leave(true)), "{question}");
+        let began = Instant::now();
+        while !run(&mut app, false, vec![]).iter().any(|t| t == question) {
+            assert!(began.elapsed() < Duration::from_secs(5), "{question}");
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        app.dialog = Dialog::None;
+        app.error.clear();
+    }
+}
+
+#[test]
+fn jumping_around_during_a_visit_keeps_the_saved_place() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..500)
+        .map(|n| format!("<p>Row {n} holds a quiet garden by the river.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Position(1000, -5., 0.05)).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let frame = |reader: &mut Reader, lib: &mut Library, width: f32, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 700.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        });
+        out.shapes.iter().any(
+            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("Back to 5%")),
+        )
+    };
+    let place = |lib: &Library| -> (i64, f64, f64) {
+        lib.db
+            .query_row("SELECT anchor,progress,opened FROM books", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+    };
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let rest = |reader: &mut Reader, lib: &mut Library| {
+        for _ in 0..70 {
+            std::thread::sleep(Duration::from_millis(5));
+            frame(reader, lib, 900., vec![]);
+        }
+    };
+    let old = place(&lib);
+    for (way, at) in [
+        ("progress line", pos2(800., 699.)),
+        ("scroll bar", pos2(896., 500.)),
+        ("end", Pos2::ZERO),
+        ("home", Pos2::ZERO),
+    ] {
+        let mut reader = Reader::new(&lib, id, Some(9000)).unwrap();
+        for _ in 0..2 {
+            frame(&mut reader, &mut lib, 900., vec![Event::PointerMoved(at)]);
+        }
+        if way == "end" || way == "home" {
+            let name = if way == "end" { Key::End } else { Key::Home };
+            frame(&mut reader, &mut lib, 900., key(name));
+        } else {
+            for pressed in [true, false] {
+                frame(&mut reader, &mut lib, 900., vec![press(at, pressed)]);
+            }
+        }
+        rest(&mut reader, &mut lib);
+        assert_eq!(place(&lib), old, "{way}");
+        assert!(frame(&mut reader, &mut lib, 900., vec![]), "{way}");
+        frame(&mut reader, &mut lib, 760., vec![]);
+        frame(&mut reader, &mut lib, 900., vec![]);
+        reader.save(&mut lib).unwrap();
+        assert_eq!(place(&lib), old, "{way}");
+        if way == "progress line" {
+            for _ in 0..2 {
+                frame(&mut reader, &mut lib, 900., key(Key::PageUp));
+            }
+            reader.save(&mut lib).unwrap();
+            assert_eq!(place(&lib), old);
+            for _ in 0..3 {
+                frame(&mut reader, &mut lib, 900., key(Key::PageUp));
+            }
+            reader.save(&mut lib).unwrap();
+            let new = place(&lib);
+            assert!(new.1 > 0.5 && new.1 < 0.95 && new.2 > old.2, "{new:?}");
+            lib.update(id, Change::Position(1000, -5., 0.05)).unwrap();
+            lib.db
+                .execute("UPDATE books SET opened=?", [old.2])
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_thought_survives_composing_and_a_closing_key() {
+    use eframe::App as _;
+    for case in [
+        "compose", "commit", "escape", "press", "done", "space", "typing", "erase", "tab", "enter",
+        "wheel",
+    ] {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        fs::write(&path, STORY).unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let id = lib.import(&path).unwrap();
+        let passage = Passage {
+            start: 0,
+            stop: 7,
+            words: "Chapter".into(),
+            thoughts: vec![(1, "Old".to_owned()); usize::from(case == "tab")],
+            kept: 1,
+            seen: 0,
+            resting: false,
+        };
+        lib.update(id, Change::Passages(vec![passage])).unwrap();
+        let mut reader = Reader::open(&mut lib, id).unwrap();
+        reader.noted = Some(0);
+        let mut app = App::new(
+            home.path().into(),
+            Some(lib),
+            Appearance::default(),
+            Dialog::None,
+            String::new(),
+        );
+        app.launch = Entrance::DURATION;
+        app.updates = Some(UpdateCheck {
+            available: None,
+            failed: None,
+        });
+        app.reader = Some(reader);
+        app.note = Note::new(app.lib.as_ref().unwrap(), id, 0);
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in [
+            "Display",
+            "Inter",
+            "Strong",
+            "SemiBold",
+            "Medium",
+            "Icons",
+            "Regular",
+            "Bold",
+            "Italic",
+            "BoldItalic",
+        ] {
+            let family = fonts.families[&FontFamily::Proportional].clone();
+            fonts.families.insert(FontFamily::Name(name.into()), family);
+        }
+        ctx.set_fonts(fonts);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.;
+        let mut run = |app: &mut App, events: Vec<Event>| {
+            time += 0.5;
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            app.raw_input_hook(&ctx, &mut input);
+            let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
+            let mut stack: Vec<Shape> = shapes.into_iter().map(|s| s.shape).collect();
+            let mut done = None;
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    Shape::Vec(list) => stack.extend(list),
+                    Shape::Text(t) if t.galley.text() == "Done" => {
+                        done = Some(t.pos + t.galley.size() / 2.);
+                    }
+                    _ => {}
+                }
+            }
+            done
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
+        let done = run(&mut app, vec![Event::Text("one ".into())]);
+        let two = Event::Text("two".into());
+        for events in match case {
+            "compose" | "commit" => vec![
+                vec![
+                    Event::Ime(ImeEvent::Enabled),
+                    Event::Ime(ImeEvent::Preedit("ni".into())),
+                ],
+                if case == "compose" {
+                    vec![key(Key::Escape), Event::Ime(ImeEvent::Disabled)]
+                } else {
+                    vec![
+                        key(Key::Enter),
+                        Event::Ime(ImeEvent::Commit("two".into())),
+                        Event::Ime(ImeEvent::Disabled),
+                    ]
+                },
+            ],
+            "escape" => vec![vec![two, key(Key::Escape)]],
+            "press" => vec![vec![two, press(pos2(1100., 700.), true)]],
+            "space" => vec![vec![
+                two,
+                key(Key::Escape),
+                key(Key::Space),
+                Event::Text(" ".into()),
+            ]],
+            "typing" => vec![vec![
+                two,
+                press(pos2(1100., 700.), true),
+                Event::Text("j".into()),
+            ]],
+            "erase" => vec![vec![
+                key(Key::Backspace),
+                key(Key::Backspace),
+                key(Key::Escape),
+            ]],
+            "tab" => vec![vec![two, key(Key::Tab), Event::Text("x".into())]],
+            "enter" => vec![vec![
+                two,
+                Event::Key {
+                    key: Key::Enter,
+                    physical_key: Some(Key::Enter),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        command: true,
+                        ..Modifiers::NONE
+                    },
+                },
+            ]],
+            "wheel" => {
+                std::thread::sleep(Duration::from_millis(320));
+                vec![vec![
+                    two,
+                    Event::PointerMoved(pos2(1100., 700.)),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta: vec2(0., -1.),
+                        modifiers: Modifiers::NONE,
+                    },
+                ]]
+            }
+            _ => {
+                let at = done.unwrap();
+                vec![vec![
+                    two,
+                    Event::PointerMoved(at),
+                    press(at, true),
+                    press(at, false),
+                ]]
+            }
+        } {
+            run(&mut app, events);
+        }
+        for _ in 0..2 {
+            run(&mut app, vec![]);
+        }
+        let open = matches!(case, "compose" | "commit" | "tab");
+        assert_eq!(app.note.is_some(), open, "{case}");
+        let thoughts = match &app.note {
+            Some(note) => &note.thoughts,
+            None => &app.lib.as_ref().unwrap().books[0].passages[0].thoughts,
+        };
+        let [first, last] = [thoughts.first(), thoughts.last()].map(|t| t.unwrap().1.as_str());
+        match case {
+            "compose" => assert!(last.starts_with("one ")),
+            "erase" => assert_eq!(last, "on"),
+            "tab" => assert_eq!((first.len(), last), (4, "one two"), "{first}"),
+            _ => assert_eq!(last, "one two", "{case}"),
+        }
+    }
+}
+
+#[test]
+fn one_long_escape_closes_one_thing() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let passage = Passage {
+        start: 0,
+        stop: 7,
+        words: "Chapter".into(),
+        thoughts: vec![],
+        kept: 1,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.;
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        time += 0.1;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        app.raw_input_hook(&ctx, &mut input);
+        let _ = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+    };
+    let [down, up] = [true, false].map(|pressed| Event::Key {
+        key: Key::Escape,
+        physical_key: Some(Key::Escape),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let composing = Event::Ime(ImeEvent::Preedit("ni".into()));
+    for way in [
+        "held",
+        "released",
+        "refocused",
+        "composed",
+        "abandoned",
+        "emptied",
+    ] {
+        let lib = app.lib.as_mut().unwrap();
+        app.notebook = Some(Notebook::new());
+        app.reader = Some(Reader::open(lib, id).unwrap());
+        app.reader.as_mut().unwrap().noted = Some(0);
+        app.note = Note::new(lib, id, 0);
+        for _ in 0..3 {
+            run(&mut app, vec![up.clone()]);
+        }
+        if way == "composed" {
+            run(&mut app, vec![composing.clone()]);
+            run(&mut app, vec![down.clone(), Event::Ime(ImeEvent::Disabled)]);
+            for _ in 0..5 {
+                run(&mut app, vec![down.clone()]);
+            }
+            assert!(app.note.is_some());
+            run(&mut app, vec![up.clone()]);
+        }
+        if way == "emptied" {
+            run(&mut app, vec![composing.clone()]);
+            run(&mut app, vec![Event::Ime(ImeEvent::Preedit("".into()))]);
+        }
+        run(&mut app, vec![down.clone()]);
+        for _ in 0..5 {
+            run(&mut app, vec![down.clone()]);
+        }
+        assert!(app.note.is_none() && app.reader.is_some(), "{way}");
+        match way {
+            "released" | "composed" | "emptied" => {
+                run(&mut app, vec![up.clone(), down.clone()]);
+            }
+            "refocused" => {
+                run(&mut app, vec![Event::WindowFocused(false)]);
+                run(&mut app, vec![down.clone()]);
+            }
+            "abandoned" => {
+                run(&mut app, vec![up.clone(), composing.clone()]);
+                run(&mut app, vec![down.clone()]);
+            }
+            _ => {
+                assert!(app.notebook.is_some());
+                continue;
+            }
+        }
+        run(&mut app, vec![]);
+        assert!(app.reader.is_none() && app.notebook.is_some(), "{way}");
+    }
+}
+
+#[test]
+fn escape_during_a_glide_closes_only_the_selection() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let rows = "<p>Slow roots drink the patient rain.</p>".repeat(90);
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &rows),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let reader = Reader::open(&mut lib, id).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.reader = Some(reader);
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+    };
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let escape = [true, false].map(|pressed| Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let [from, to] = [pos2(200., 300.), pos2(420., 420.)];
+    run(&mut app, vec![Event::PointerMoved(from)]);
+    app.reader.as_mut().unwrap().opened -= Duration::from_secs(1);
+    run(&mut app, vec![press(from, true)]);
+    run(&mut app, vec![Event::PointerMoved(to)]);
+    run(
+        &mut app,
+        vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0., -3.),
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    run(&mut app, vec![press(to, false)]);
+    assert_eq!(app.reader.as_ref().unwrap().bar, Some(Rect::NOTHING));
+    run(&mut app, escape.to_vec());
+    assert!(app.reader.as_ref().is_some_and(|r| r.bar.is_none()));
+    run(&mut app, escape.to_vec());
+    assert!(app.reader.is_none());
+}
+
+#[test]
+fn notebook_rests_on_whole_pixels_at_every_scale() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let list = (0..30)
+        .map(|n| Passage {
+            start: n * 100,
+            stop: n * 100 + 50,
+            words: format!("Words {n}"),
+            thoughts: vec![],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        })
+        .collect();
+    lib.update(id, Change::Passages(list)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let list = app.lib.as_ref().unwrap().books[0].passages.clone();
+    for ratio in [1f32, 1.05, 1.1, 1.25, 1.3, 1.35, 1.5, 1.67, 1.75, 2.25] {
+        let lib = app.lib.as_mut().unwrap();
+        lib.update(id, Change::Passages(list.clone())).unwrap();
+        app.notebook = Some(Notebook::new());
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in [
+            "Display", "Strong", "SemiBold", "Medium", "Icons", "Inter", "Regular",
+        ] {
+            let family = fonts.families[&FontFamily::Proportional].clone();
+            fonts.families.insert(FontFamily::Name(name.into()), family);
+        }
+        ctx.set_fonts(fonts);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut App, events: Vec<Event>| {
+            app.notebook.as_mut().unwrap().at -= Duration::from_millis(5);
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(ratio);
+            let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
+            let mut tops = shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.width() == 3. => Some(r.rect.top()),
+                _ => None,
+            });
+            tops.next().zip(tops.next_back())
+        };
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        let end = [true, false].map(|pressed| Event::Key {
+            key: Key::End,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        run(&mut app, end.to_vec());
+        let mut frames = 0;
+        while app.notebook.as_ref().unwrap().scroll.4 {
+            run(&mut app, vec![]);
+            frames += 1;
+            assert!(frames < 500, "{ratio}");
+        }
+        let place = app.notebook.as_ref().unwrap().scroll.0 * ratio;
+        assert!(frames > 5 && place > 500., "{ratio} {frames} {place}");
+        assert!((place - place.round()).abs() < 0.01, "{ratio} {place}");
+        let (first, last) = run(&mut app, vec![]).unwrap();
+        let drift = |place: f32| {
+            let moved = (place - first) * ratio;
+            (moved - moved.round()).abs()
+        };
+        let tall = app.notebook.as_ref().unwrap().rows[24].3;
+        let mut left = list.clone();
+        left.remove(23);
+        let lib = app.lib.as_mut().unwrap();
+        lib.update(id, Change::Passages(left)).unwrap();
+        let mut steady = None;
+        let mut between = 0;
+        for age in (0..180).step_by(15) {
+            let since = Instant::now().checked_sub(Duration::from_millis(age));
+            app.notebook.as_mut().unwrap().slide = Some((id, 2300, tall, since.unwrap()));
+            let (above, shown) = run(&mut app, vec![]).unwrap();
+            assert!((shown - last).abs() * ratio < 0.51, "{ratio} {age}");
+            if app.notebook.as_ref().unwrap().slide.is_some() {
+                let place = *steady.get_or_insert(shown);
+                assert!((shown - place).abs() < 0.02, "{ratio} {age} {shown}");
+                between += usize::from(drift(above) > 0.05);
+            }
+        }
+        assert!(between > 2, "{ratio} {between}");
+        app.notebook.as_mut().unwrap().slide = None;
+        let (above, _) = run(&mut app, vec![]).unwrap();
+        assert!(drift(above) < 0.01, "{ratio} {above}");
+    }
+}
+
+#[test]
+fn rows_close_up_after_a_removed_passage() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let list = (0..4)
+        .map(|n| Passage {
+            start: n * 5,
+            stop: n * 5 + 4,
+            words: format!("Words {n}"),
+            thoughts: vec![],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        })
+        .collect();
+    lib.update(id, Change::Passages(list)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.notebook = Some(Notebook::new());
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display", "Strong", "SemiBold", "Medium", "Icons", "Inter", "Regular",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.;
+    let mut run = |app: &mut App, pause: f64, events: Vec<Event>| {
+        time += pause;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut labels = HashMap::new();
+        let mut rules = vec![];
+        for s in ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes {
+            match s.shape {
+                Shape::Text(t) => {
+                    labels.insert(t.galley.text().to_owned(), t.pos + t.galley.size() / 2.);
+                }
+                Shape::Rect(r) if r.rect.width() == 3. => rules.push(r.rect.top()),
+                _ => {}
+            }
+        }
+        (labels, rules)
+    };
+    for left in [3, 2, 1, 0] {
+        for _ in 0..3 {
+            run(&mut app, 0.5, vec![]);
+        }
+        let (labels, start) = run(&mut app, 0.5, vec![]);
+        assert_eq!(start.len(), left + 1);
+        let row = usize::from(left > 1);
+        let words = &app.lib.as_ref().unwrap().books[0].passages[row].words;
+        for (label, button) in [
+            (words.clone(), PointerButton::Secondary),
+            ("Remove Passage".into(), PointerButton::Primary),
+        ] {
+            let at = if button == PointerButton::Primary {
+                run(&mut app, 0.5, vec![]).0[&label]
+            } else {
+                labels[&label]
+            };
+            run(&mut app, 0.5, vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                let press = Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                run(&mut app, 0.01, vec![press]);
+            }
+        }
+        assert_eq!(app.lib.as_ref().unwrap().books[0].passages.len(), left);
+        assert_eq!(app.fade.is_empty(), left > 0);
+        assert_eq!(app.notebook.as_ref().unwrap().slide.is_some(), left > 0);
+        if left == 0 {
+            break;
+        }
+        let mut path = vec![];
+        let slide = app.notebook.as_mut().unwrap().slide.as_mut().unwrap();
+        slide.3 = Instant::now() + Duration::from_secs(60);
+        let (_, still) = run(&mut app, 0.01, vec![]);
+        for n in 0..left {
+            let from = start[if n < row { n } else { n + 1 }];
+            assert!((still[n] - from).abs() < 0.01, "{still:?} {start:?}");
+        }
+        let slide = app.notebook.as_mut().unwrap().slide.as_mut().unwrap();
+        slide.3 = Instant::now();
+        while app.notebook.as_ref().unwrap().slide.is_some() {
+            path.push(run(&mut app, 0.01, vec![]).1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.len() > 5 && path.iter().all(|p| p.len() == left));
+        for n in 0..left {
+            let from = start[if n < row { n } else { n + 1 }];
+            assert!((path[0][n] - from).abs() < 24., "{path:?} {start:?}");
+            assert!(path.windows(2).all(|p| p[1][n] <= p[0][n]));
+            assert!((path.last().unwrap()[n] - start[n]).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn emoji_leave_their_invisible_marks_behind() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        None,
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    let mut input = RawInput {
+        events: vec![
+            Event::Text("❤\u{fe0f}".into()),
+            Event::Text("\u{fe0f}".into()),
+            Event::Paste("☀\u{fe0f} all\u{fe0e} day".into()),
+            Event::Ime(ImeEvent::Commit("❤\u{fe0f}".into())),
+        ],
+        ..Default::default()
+    };
+    app.raw_input_hook(&Context::default(), &mut input);
+    assert_eq!(
+        input.events,
+        [
+            Event::Text("❤".into()),
+            Event::Paste("☀ all day".into()),
+            Event::Ime(ImeEvent::Commit("❤".into())),
+        ]
+    );
+}
+
+#[test]
+fn quiet_labels_stay_readable_on_every_page() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..200)
+        .map(|n| format!("<p>Row {n} holds a quiet garden beside the river.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let src = Reader::open(&mut lib, id).unwrap().src.clone();
+    let starts: Vec<usize> = (0..200)
+        .map(|n| src.find(&format!("Row {n} ")).unwrap())
+        .collect();
+    let list = starts
+        .iter()
+        .enumerate()
+        .map(|(n, start)| Passage {
+            start: *start,
+            stop: start + 3,
+            words: "Row".into(),
+            thoughts: vec![(20000, "Calm".to_owned()); usize::from(n != 150)],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        })
+        .collect();
+    lib.update(id, Change::Passages(list)).unwrap();
+    lib.update(id, Change::Position(starts[190], -5., 1.))
+        .unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Inter",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.;
+    let tall = std::cell::Cell::new(800.);
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        time += 0.4;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., tall.get()))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let shapes = ctx.run(input, |ctx| app.update(ctx, &mut frame)).shapes;
+        let mut stack: Vec<Shape> = shapes.into_iter().rev().map(|s| s.shape).collect();
+        let mut flat = vec![];
+        while let Some(shape) = stack.pop() {
+            match shape {
+                Shape::Vec(list) => stack.extend(list.into_iter().rev()),
+                shape => flat.push(shape),
+            }
+        }
+        flat
+    };
+    let read = |shapes: &[Shape], label: &str| {
+        let blend = |page: [f32; 3], c: Color32| {
+            let left = 1. - f32::from(c.a()) / 255.;
+            [
+                f32::from(c.r()) + page[0] * left,
+                f32::from(c.g()) + page[1] * left,
+                f32::from(c.b()) + page[2] * left,
+            ]
+        };
+        let level = |rgb: [f32; 3]| {
+            let [r, g, b] = rgb.map(|v| {
+                let v = v / 255.;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (n, at, ink) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(n, s)| match s {
+                Shape::Text(t) if t.galley.text() == label => {
+                    let own = t.galley.job.sections[0].format.color;
+                    let ink = if own == Color32::PLACEHOLDER {
+                        t.fallback_color
+                    } else {
+                        own
+                    };
+                    Some((n, t.pos + t.galley.size() / 2., ink))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label}"));
+        let mut page = [0.; 3];
+        for shape in &shapes[..n] {
+            if let Shape::Rect(r) = shape
+                && r.blur_width == 0.
+                && r.rect.contains(at)
+            {
+                page = blend(page, r.fill);
+            }
+        }
+        let [a, b] = [level(page), level(blend(page, ink))];
+        let contrast = a.max(b) / a.min(b);
+        assert!(contrast >= 4.5, "{label} {contrast} on {page:?}");
+        at
+    };
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let dots = |shapes: &[Shape]| -> Vec<Pos2> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Circle(c) if c.radius == 3. => Some(c.center),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut hidden = 0;
+    for (_, paper, ink) in THEMES {
+        app.look.paper = paper;
+        app.look.ink = ink;
+        let lib = app.lib.as_mut().unwrap();
+        app.reader = Some(Reader::new(lib, id, Some(starts[100])).unwrap());
+        app.reader.as_mut().unwrap().dictionary.enabled = false;
+        for _ in 0..3 {
+            run(&mut app, vec![Event::PointerMoved(pos2(600., 5.))]);
+        }
+        for height in [812., 824., 836., 848., 800.] {
+            tall.set(height);
+            run(&mut app, vec![]);
+            let shapes = run(&mut app, vec![]);
+            let pill = read(&shapes, "Back to 100%");
+            let place = shapes
+                .iter()
+                .find_map(|s| match s {
+                    Shape::Rect(r) if r.corner_radius.nw == 10 && r.rect.contains(pill) => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let shown = dots(&shapes);
+            assert!(shown.len() > 5);
+            assert!(shown.iter().all(|p| !place.expand(4.).contains(*p)));
+            let gaps = shown.windows(2).map(|p| p[1].y - p[0].y);
+            hidden += usize::from(gaps.fold(0., f32::max) > 60.);
+        }
+        let pill = read(&run(&mut app, vec![]), "Back to 100%");
+        run(&mut app, vec![Event::PointerMoved(pill)]);
+        read(&run(&mut app, vec![]), "Back to 100%");
+        run(&mut app, vec![press(pill, true)]);
+        read(&run(&mut app, vec![]), "Back to 100%");
+        run(&mut app, vec![Event::PointerMoved(pos2(600., 5.))]);
+        run(&mut app, vec![press(pos2(600., 5.), false)]);
+        let reader = app.reader.as_mut().unwrap();
+        reader.opened -= Duration::from_secs(1);
+        let [from, to] = [pos2(500., 300.), pos2(640., 300.)];
+        run(&mut app, vec![Event::PointerMoved(from)]);
+        run(&mut app, vec![press(from, true)]);
+        run(&mut app, vec![Event::PointerMoved(to)]);
+        run(&mut app, vec![press(to, false)]);
+        run(&mut app, vec![]);
+        std::thread::sleep(Duration::from_millis(260));
+        for hint in ["H", "N"] {
+            let at = read(&run(&mut app, vec![]), hint);
+            run(&mut app, vec![Event::PointerMoved(at)]);
+            read(&run(&mut app, vec![]), hint);
+        }
+    }
+    assert!(hidden > 0);
+    for (start, hint, reading) in [
+        (starts[150], "Add a thought…", true),
+        (starts[99], "What do you think now?", false),
+    ] {
+        let lib = app.lib.as_mut().unwrap();
+        app.reader = reading.then(|| Reader::new(lib, id, Some(start)).unwrap());
+        run(&mut app, vec![]);
+        app.note = Note::new(app.lib.as_ref().unwrap(), id, start);
+        for _ in 0..4 {
+            run(&mut app, vec![]);
+            std::thread::sleep(Duration::from_millis(90));
+        }
+        read(&run(&mut app, vec![]), hint);
+    }
+}
+
+#[test]
+fn notebook_dates_and_ways_back_read_right() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let dates = [
+        (20810, "Today"),
+        (20809, "Yesterday"),
+        (20808, "21 December"),
+        (20454, "1 January"),
+        (20453, "31 December 2025"),
+        (19782, "29 February 2024"),
+    ];
+    let list = dates
+        .iter()
+        .enumerate()
+        .map(|(n, (day, _))| Passage {
+            start: n,
+            stop: n + 1,
+            words: format!("Passage {n}"),
+            thoughts: vec![(*day, "Words".into())],
+            kept: 20000,
+            seen: 0,
+            resting: false,
+        })
+        .collect();
+    lib.update(id, Change::Passages(list)).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    app.notebook = Some(Notebook::new());
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        app.day = (20810, Some(Instant::now()));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 900.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.update(ctx, &mut frame))
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let shown = run(&mut app, vec![]);
+    for (_, date) in dates {
+        assert!(shown.iter().any(|t| t.0 == date), "{date}");
+    }
+    app.note = Note::new(app.lib.as_ref().unwrap(), id, 0);
+    let shown = run(&mut app, vec![]);
+    let at = shown.iter().find(|t| t.0 == "Notebook").unwrap().1;
+    run(&mut app, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false, true, false] {
+        let press = Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run(&mut app, vec![press]);
+    }
+    assert!(app.note.is_none() && app.notebook.is_some());
+    app.reader = Reader::new(app.lib.as_ref().unwrap(), id, Some(0)).ok();
+    for (notebook, label) in [(true, " Notebook"), (false, " Library")] {
+        app.notebook = notebook.then(Notebook::new);
+        let mut shown = vec![];
+        for _ in 0..3 {
+            shown = run(&mut app, vec![Event::PointerMoved(pos2(300., 12.))]);
+        }
+        assert!(shown.iter().any(|t| t.0 == label), "{label}");
+    }
+}
+
+#[test]
+fn unsaved_thoughts_are_never_lost_in_silence() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
+                _ => None,
+            })
+            .collect();
+        texts
+    };
+    let mut click = |app: &mut App, label: &str, events: Vec<Event>| {
+        for _ in 0..3 {
+            run(app, vec![]);
+        }
+        run(app, events);
+        if !matches!(app.dialog, Dialog::None) {
+            std::thread::sleep(Duration::from_millis(520));
+        }
+        let texts = run(app, vec![]);
+        let at = texts.iter().find(|t| t.0 == label).unwrap().1;
+        run(app, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            let press = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(app, vec![press]);
+        }
+        run(app, vec![])
+    };
+    let passage = Passage {
+        start: 12,
+        stop: 24,
+        words: "First & last".into(),
+        thoughts: vec![],
+        kept: 9000,
+        seen: 0,
+        resting: false,
+    };
+    let lib = app.lib.as_mut().unwrap();
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    app.reader = Some(Reader::open(lib, id).unwrap());
+    app.reader.as_mut().unwrap().think = Some(12);
+    let typed = vec![Event::Text("First view".into())];
+    click(&mut app, "Remove Passage…", typed);
+    assert!(matches!(app.dialog, Dialog::Remove(_, 12)));
+    click(&mut app, "Cancel", vec![]);
+    let meta = app.lib.as_ref().unwrap().books[0].dir.join("metadata.db");
+    let away = meta.with_extension("away");
+    fs::rename(&meta, &away).unwrap();
+    let texts = click(&mut app, "Done", vec![Event::Text(" and more".into())]);
+    assert!(matches!(app.dialog, Dialog::Leave(false)));
+    assert!(texts.iter().any(|t| t.0 == "Couldn’t save your thought"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.0.contains("loses your latest words"))
+    );
+    click(&mut app, "Leave", vec![]);
+    assert!(app.note.is_none() && matches!(app.dialog, Dialog::None));
+    app.reader = None;
+    for (label, error) in [
+        ("Let It Rest", "Couldn’t save this passage"),
+        ("Remove", "Couldn’t remove this passage"),
+    ] {
+        app.note = None;
+        if label == "Remove" {
+            app.dialog = Dialog::Remove(id, 12);
+        } else {
+            app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+        }
+        click(&mut app, label, vec![]);
+        assert!(app.error.starts_with(error), "{label}");
+        app.error.clear();
+        app.dialog = Dialog::None;
+    }
+    fs::rename(&away, &meta).unwrap();
+    let lib = app.lib.as_mut().unwrap();
+    let list = [12, 30, 50]
+        .map(|start| Passage {
+            start,
+            stop: start + 4,
+            words: format!("Words {start}"),
+            thoughts: vec![(9000, "Kept".into())],
+            kept: 9000,
+            seen: 0,
+            resting: false,
+        })
+        .into();
+    lib.update(id, Change::Passages(list)).unwrap();
+    app.dialog = Dialog::Remove(id, 30);
+    click(&mut app, "Remove", vec![]);
+    let left = &app.lib.as_ref().unwrap().books[0].passages;
+    assert_eq!(left.iter().map(|p| p.start).collect::<Vec<_>>(), [12, 50]);
+}
+
+#[test]
+fn notebook_survives_drops_closing_and_long_days() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Open).unwrap();
+    let today: i64 = lib.db.query_row(TODAY, [], |r| r.get(0)).unwrap();
+    let passage = Passage {
+        start: 12,
+        stop: 24,
+        words: "First & last".into(),
+        thoughts: vec![],
+        kept: today - 30,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let index = root.path().join("library.db");
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run =
+        |app: &mut App, close: bool, dropped: Option<&std::path::Path>, events: Vec<Event>| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            input
+                .dropped_files
+                .extend(dropped.map(|path| eframe::egui::DroppedFile {
+                    path: Some(path.into()),
+                    ..Default::default()
+                }));
+            if close {
+                let port = input.viewports.entry(ViewportId::ROOT).or_default();
+                port.events.push(ViewportEvent::Close);
+            }
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            out.viewport_output[&ViewportId::ROOT].commands.clone()
+        };
+    app.day = (
+        today - 1,
+        Instant::now().checked_sub(Duration::from_secs(61)),
+    );
+    app.launch = 0.2;
+    run(&mut app, false, None, vec![]);
+    assert_eq!((app.day.0, app.marked), (today, Some(id)));
+    app.launch = 0.2;
+    run(&mut app, true, None, vec![]);
+    let seen: i64 = Connection::open(index)
+        .unwrap()
+        .query_row("SELECT seen FROM passages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seen, today);
+    app.launch = Entrance::DURATION;
+    let second = home.path().join("second.fb2");
+    fs::write(&second, STORY.replace("Quiet Garden", "Second")).unwrap();
+    app.notebook = Some(Notebook::new());
+    run(&mut app, false, None, vec![]);
+    run(&mut app, false, Some(&second), vec![]);
+    run(&mut app, false, None, vec![]);
+    assert!(app.notebook.is_none());
+    assert_eq!(app.lib.as_ref().unwrap().books.len(), 2);
+    let lib = app.lib.as_mut().unwrap();
+    app.reader = Some(Reader::open(lib, id).unwrap());
+    app.reader.as_mut().unwrap().think = Some(12);
+    for _ in 0..4 {
+        run(&mut app, false, None, vec![]);
+    }
+    let long = "Slowly now. ".repeat(800);
+    run(&mut app, false, None, vec![Event::Text(long.clone())]);
+    let began = app.note.as_ref().unwrap().typed.unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    run(&mut app, false, None, vec![Event::Text("!".into())]);
+    let note = app.note.as_ref().unwrap();
+    assert_eq!(note.typed, Some(began));
+    assert_eq!(note.thoughts[0].1, long + "!");
+    let full = Event::Key {
+        key: Key::F11,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let commands = run(&mut app, false, None, vec![full]);
+    assert!(commands.contains(&ViewportCommand::Fullscreen(true)));
+}
+
+#[test]
+fn return_pill_waits_until_nothing_covers_the_page() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..300)
+        .map(|n| format!("<p>Row {n} holds a quiet garden by the river.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Position(500, -5., 0.1)).unwrap();
+    let mut reader = Reader::new(&lib, id, Some(9000)).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = |active: bool, covered: bool, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(
+                        ui,
+                        &mut lib,
+                        &mut Appearance::default(),
+                        active,
+                        false,
+                        covered,
+                    )
+                    .unwrap();
+            });
+        });
+        ["Row ", "Back to "].map(|start| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with(start) => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        })
+    };
+    frame(true, false, vec![]);
+    let [row, pill] = frame(true, false, vec![]);
+    let at = pill.unwrap();
+    for (active, covered) in [(true, true), (false, false), (true, false)] {
+        frame(active, covered, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            let press = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(active, covered, vec![press]);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        frame(active, covered, vec![]);
+        let moved = frame(active, covered, vec![])[0] != row;
+        assert_eq!(moved, active && !covered);
+    }
+}
+
+#[test]
+fn quitting_without_a_close_request_keeps_words_and_place() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let rows = "<p>Slow roots drink the patient rain.</p>".repeat(90);
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &rows),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let passage = Passage {
+        start: 12,
+        stop: 24,
+        words: "First & last".into(),
+        thoughts: vec![],
+        kept: 20000,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.reader = Some(Reader::open(app.lib.as_mut().unwrap(), id).unwrap());
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let down = [true, false].map(|pressed| Event::Key {
+        key: Key::PageDown,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    for events in [vec![], vec![], down.to_vec()] {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+    }
+    app.note = Note::new(app.lib.as_ref().unwrap(), id, 12);
+    app.note.as_mut().unwrap().thoughts[0].1 = "Slower now".into();
+    app.on_exit(None);
+    drop(app);
+    let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert_eq!(lib.books[0].passages[0].thoughts[0].1, "Slower now");
+    assert!(lib.books[0].progress.is_some_and(|p| p > 0.1));
+}
+
+#[test]
+fn a_damaged_book_file_is_rebuilt_by_the_next_save() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let rows = "<p>Slow roots drink the patient rain.</p>".repeat(500);
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &rows),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let kept = Passage {
+        start: 12,
+        stop: 22,
+        words: "Slow roots".into(),
+        thoughts: vec![(20000, "Calm".into())],
+        kept: 20000,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![kept.clone()]))
+        .unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    drop(lib);
+    let content = "SELECT content FROM books";
+    let expected: String = Connection::open(&meta)
+        .unwrap()
+        .query_row(content, [], |r| r.get(0))
+        .unwrap();
+    let good = fs::read(&meta).unwrap();
+    let mut healed = 0;
+    for page in 0..good.len() / 4096 {
+        let mut bad = good.clone();
+        bad[page * 4096..(page + 1) * 4096].fill(0);
+        fs::write(&meta, &bad).unwrap();
+        let broken = Connection::open(&meta)
+            .and_then(|data| data.query_row(content, [], |r| r.get::<_, String>(0)))
+            .is_err();
+        healed += usize::from(broken);
+        let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+        lib.update(id, Change::Position(page + 1, -5., 0.5))
+            .unwrap();
+        assert!(lib.books[0].passages[0] == kept && lib.recovered.is_none());
+        drop(lib);
+        let data = Connection::open(&meta).unwrap();
+        let saved: String = data.query_row(content, [], |r| r.get(0)).unwrap();
+        let place: usize = data
+            .query_row("SELECT anchor FROM books", [], |r| r.get(0))
+            .unwrap();
+        let words: String = data
+            .query_row("SELECT words FROM passages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((place, words), (page + 1, kept.words.clone()));
+        assert!(!broken || saved == expected, "{page}");
+    }
+    assert!(healed > 4, "{healed}");
+}
+
+#[test]
+fn files_of_different_age_join_into_the_newer_passages() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    drop(lib);
+    let files = [root.path().join("library.db"), meta];
+    let passage = |start: usize, stop: usize, thoughts: &[&str]| Passage {
+        start,
+        stop,
+        words: format!("{start} to {stop}"),
+        thoughts: thoughts.iter().map(|t| (20000, t.to_string())).collect(),
+        kept: 20000,
+        seen: 0,
+        resting: false,
+    };
+    let rested = Passage {
+        seen: 20010,
+        resting: true,
+        ..passage(3, 8, &[])
+    };
+    for (older, newer) in [
+        (
+            vec![passage(3, 8, &["Early"])],
+            vec![passage(3, 20, &["Early", "Late"])],
+        ),
+        (
+            vec![passage(8, 11, &["A"]), passage(14, 20, &["B"])],
+            vec![passage(5, 22, &["A", "B", "C"])],
+        ),
+        (
+            vec![passage(5, 11, &["A"]), passage(16, 22, &["B"])],
+            vec![passage(5, 22, &["A", "B"])],
+        ),
+        (vec![passage(3, 8, &[])], vec![rested]),
+        (
+            vec![passage(3, 8, &["So", "So sl"])],
+            vec![passage(3, 8, &["So", "So slow"])],
+        ),
+    ] {
+        let mut stages = vec![];
+        for list in [&older, &newer] {
+            let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+            lib.update(id, Change::Passages(list.clone())).unwrap();
+            drop(lib);
+            stages.push(files.each_ref().map(|file| fs::read(file).unwrap()));
+        }
+        for n in [0, 1] {
+            for (file, bytes) in files.iter().zip(&stages[1]) {
+                fs::write(file, bytes).unwrap();
+            }
+            fs::write(&files[n], &stages[0][n]).unwrap();
+            for lost in [None, None, Some(0), Some(1)] {
+                if let Some(k) = lost {
+                    fs::remove_file(&files[k]).unwrap();
+                }
+                let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+                assert_eq!(lib.books[0].passages, newer, "{n} {lost:?}");
+                for file in &files {
+                    let rows: usize = Connection::open(file)
+                        .unwrap()
+                        .query_row("SELECT count(*) FROM passages", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(rows, newer.len(), "{n} {lost:?} {file:?}");
+                }
+            }
+        }
+    }
+    let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    let list = vec![passage(2, 20, &["A"]), passage(4, 9, &["B"])];
+    lib.update(id, Change::Passages(list)).unwrap();
+    drop(lib);
+    let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert_eq!(lib.books[0].passages, [passage(2, 20, &["A", "B"])]);
+}
+
+#[test]
+fn a_failed_save_never_moves_the_page_of_a_visit() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body = (0..500)
+        .map(|n| format!("<p>Row {n} holds a quiet garden by the river.</p>"))
+        .collect::<String>();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.update(id, Change::Position(1000, -5., 0.05)).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    let away = meta.with_extension("away");
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut reader = Reader::new(&lib, id, Some(9000)).unwrap();
+    let mut failures = 0;
+    let mut frame = |width: f32, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 700.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let shown =
+                    reader.show(ui, &mut lib, &mut Appearance::default(), true, false, false);
+                failures += usize::from(shown.is_err());
+            });
+        });
+        let row = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.pos.y >= 0. => {
+                    let number = t.galley.text().strip_prefix("Row ")?.split(' ').next()?;
+                    number.parse::<i32>().ok()
+                }
+                _ => None,
+            })
+            .min()
+            .unwrap();
+        (row, failures)
+    };
+    frame(900., vec![]);
+    let (landed, _) = frame(900., vec![]);
+    fs::rename(&meta, &away).unwrap();
+    for _ in 0..8 {
+        let down = [true, false].map(|pressed| Event::Key {
+            key: Key::PageDown,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        frame(900., down.to_vec());
+    }
+    let began = Instant::now();
+    while frame(900., vec![]).1 == 0 {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (read, _) = frame(900., vec![]);
+    let (resized, _) = frame(760., vec![]);
+    assert!(read > landed + 50, "{landed} {read}");
+    assert!((resized - read).abs() < 3, "{read} {resized}");
+}
+
+#[test]
+fn double_click_selects_the_word_under_the_pointer() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let cases: [(&str, &[&str]); 10] = [
+        (
+            "It is late. She waits!  Does he know?",
+            &["It", "is", "late", "She", "waits", "Does", "he", "know"],
+        ),
+        (
+            "Every garden keeps well-known time - always.",
+            &["Every", "garden", "keeps", "well-known", "time", "always"],
+        ),
+        (
+            "“Don’t go,” he said. 'Tom's hat'",
+            &["Don’t", "go", "he", "said", "Tom's", "hat"],
+        ),
+        (
+            "Куда-то ушёл е\u{301}ж, а «дом» пуст…",
+            &["Куда-то", "ушёл", "е\u{301}ж", "а", "дом", "пуст"],
+        ),
+        (
+            "Old orchard<sup>12</sup> rests on the 19<sup>th</sup> day",
+            &["Old", "orchard", "12", "rests", "on", "the", "19th", "day"],
+        ),
+        (
+            "园丁没有日历。她知道季节！",
+            &["园丁没有日历", "她知道季节"],
+        ),
+        ("First line|second one", &["First", "line", "second", "one"]),
+        ("Upper||lower", &["Upper", "lower"]),
+        ("Fünf Äpfel, één café.", &["Fünf", "Äpfel", "één", "café"]),
+        (
+            "A long row of quiet words runs beside the river and the old wall until nobody remembers where the first of them began.",
+            &["quiet", "remembers", "first", "began"],
+        ),
+    ];
+    let body: String = cases.iter().map(|c| format!("<p>{}</p>", c.0)).collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    lib.db
+        .execute(
+            "UPDATE books SET content=replace(replace(content,'garden','gar'||char(173)||'den'),'|','<br/>')",
+            [],
+        )
+        .unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut time = 0.;
+    let mut frame = |wait: f64, events: Vec<Event>| {
+        time += wait;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 1600.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, &mut lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let page = frame(0.01, vec![]);
+    let hidden = |c: &char| *c == '\u{2060}';
+    let chapter: [(&str, &[&str]); 1] = [("Chapter One", &["Chapter", "One"])];
+    let [mut checked, mut ends, mut blank] = [0; 3];
+    for (line, parts) in chapter.iter().chain(&cases) {
+        let start: String = line.chars().take(9).take_while(|c| *c != '|').collect();
+        let (pos, galley) = page
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let text = t.galley.text().replace('\u{2060}', "");
+                    text.starts_with(&start)
+                        .then(|| (t.pos.to_vec2(), t.galley.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{start}"));
+        let glyphs: Vec<(char, Rect)> = galley
+            .rows
+            .iter()
+            .flat_map(|row| {
+                let newline = row.ends_with_newline.then_some(('\n', Rect::NOTHING));
+                let glyphs = row.glyphs.iter().map(|g| {
+                    let left = pos + row.pos.to_vec2() + vec2(g.pos.x, 0.);
+                    let area =
+                        Rect::from_min_size(left.to_pos2(), vec2(g.advance_width, row.size.y));
+                    (g.chr, area)
+                });
+                glyphs.chain(newline).collect::<Vec<_>>()
+            })
+            .filter(|g| !hidden(&g.0))
+            .collect();
+        let text: String = glyphs.iter().map(|g| g.0).collect();
+        let mut from = 0;
+        for part in parts.iter() {
+            from += text[from..].find(part).unwrap();
+            let first = text[..from].chars().count();
+            let last = first + part.chars().count() - 1;
+            from += part.len();
+            for at in [
+                glyphs[first].1.left_center() + vec2(1., 0.),
+                glyphs[(first + last) / 2].1.center(),
+                glyphs[last].1.right_center() - vec2(1., 0.),
+            ] {
+                frame(1., vec![Event::PointerMoved(at)]);
+                for pressed in [true, false, true, false] {
+                    let press = Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    frame(0.05, vec![press]);
+                }
+                let copied = frame(0.01, vec![Event::Copy]).platform_output.commands;
+                assert!(
+                    matches!(&copied[..], [OutputCommand::CopyText(s)] if s == part),
+                    "{part} {at}: {copied:?}"
+                );
+                checked += 1;
+            }
+        }
+        for row in &galley.rows {
+            let side = pos + row.pos.to_vec2() + vec2(row.size.x + 60., row.size.y / 2.);
+            let end = side.to_pos2();
+            frame(1., vec![Event::PointerMoved(end)]);
+            for pressed in [true, false, true, false] {
+                let press = Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(0.05, vec![press]);
+            }
+            let copied = frame(0.01, vec![Event::Copy]).platform_output.commands;
+            let text = row.text().replace('\u{2060}', "");
+            let part = text
+                .trim_end_matches(|c: char| !c.is_alphanumeric())
+                .rsplit([' ', '。'])
+                .next()
+                .unwrap();
+            blank += usize::from(part.is_empty() && copied.is_empty());
+            assert!(
+                part.is_empty() && copied.is_empty()
+                    || matches!(&copied[..], [OutputCommand::CopyText(s)] if s == part),
+                "{part}: {copied:?}"
+            );
+            ends += 1;
+        }
+    }
+    assert!(ends > 12 && blank == 1, "{ends} {blank}");
+    assert!(checked > 120, "{checked}");
+}
+
+#[test]
+fn dragging_after_a_double_click_adds_whole_words() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body: String = (0..60)
+        .map(|n| format!("<p>Row {n} opens. Row {n} rests here. Row {n} ends.</p>"))
+        .collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    reader.dictionary.enabled = false;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, wait: f64, events: Vec<Event>| {
+        time.set(time.get() + wait);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let copy = |reader: &mut Reader, lib: &mut Library| {
+        let commands = frame(reader, lib, 0.01, vec![Event::Copy])
+            .platform_output
+            .commands;
+        commands.into_iter().find_map(|c| match c {
+            OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        })
+    };
+    let page = frame(&mut reader, &mut lib, 0.01, vec![]);
+    let find = |words: &str, skip: usize| {
+        page.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let text = t.galley.text();
+                    let n = text[..text.find(words)?].chars().count() + skip;
+                    let row = &t.galley.rows[0];
+                    let left = t.pos + row.pos.to_vec2() + vec2(2., row.size.y / 2.);
+                    Some(left + vec2(row.x_offset(n), 0.))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let middle = find("Row 4 rests", 7);
+    let steps = [
+        (middle, "rests"),
+        (find("Row 4 rests here", 11), "rests"),
+        (find("Row 4 rests here", 13), "rests here"),
+        (find("Row 4 rests here", 16), "rests here."),
+        (find("Row 4 ends", 7), "rests here. Row 4 ends"),
+        (find("Row 5 opens", 1), "rests here. Row 4 ends.\nRow"),
+        (
+            find("Row 4 ends", 7) + vec2(150., 0.),
+            "rests here. Row 4 ends.",
+        ),
+        (middle + vec2(9., 0.), "rests"),
+        (find("Row 4 rests", 5), "rests"),
+        (find("Row 4 opens", 7), "opens. Row 4 rests"),
+        (
+            find("Row 3 ends", 1),
+            "Row 3 ends.\nRow 4 opens. Row 4 rests",
+        ),
+    ];
+    for (count, (to, expected)) in steps.iter().enumerate() {
+        frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(middle)]);
+        for pressed in [true, false, true] {
+            assert!(reader.bar.is_none());
+            frame(&mut reader, &mut lib, 0.1, vec![button(middle, pressed)]);
+        }
+        for (step, words) in &steps[..=count] {
+            let moved = vec![Event::PointerMoved(*step)];
+            frame(&mut reader, &mut lib, 0.1, moved);
+            assert_eq!(copy(&mut reader, &mut lib).as_deref(), Some(*words));
+            assert!(reader.bar.is_none());
+        }
+        frame(&mut reader, &mut lib, 0.1, vec![button(*to, false)]);
+        assert!(reader.bar.is_some() && reader.think.is_none());
+        let keep = [true, false].map(|pressed| Event::Key {
+            key: Key::H,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        frame(&mut reader, &mut lib, 0.1, keep.to_vec());
+        assert_eq!(lib.books[0].passages.len(), 1);
+        assert_eq!(lib.books[0].passages[0].words, *expected);
+        lib.update(id, Change::Passages(vec![])).unwrap();
+    }
+    let single = Some("rests");
+    for (wait, shift, expected) in [
+        (0.05, 0., single),
+        (0.45, 0., single),
+        (0.45, 6., single),
+        (0.6, 0., None),
+        (0.1, 12., None),
+    ] {
+        reader.think = None;
+        frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(middle)]);
+        frame(&mut reader, &mut lib, 0.01, vec![button(middle, true)]);
+        frame(&mut reader, &mut lib, 0.01, vec![button(middle, false)]);
+        let at = middle + vec2(shift, 0.);
+        frame(
+            &mut reader,
+            &mut lib,
+            wait - 0.01,
+            [Event::PointerMoved(at), button(at, true)][usize::from(expected.is_none())..].to_vec(),
+        );
+        frame(&mut reader, &mut lib, 0.01, vec![button(at, false)]);
+        assert_eq!(reader.bar.is_some(), expected.is_some(), "{wait} {shift}");
+        let copied = copy(&mut reader, &mut lib);
+        assert_eq!(copied.as_deref(), expected, "{wait} {shift}");
+    }
+    frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(middle)]);
+    for pressed in [true, false, true, false, true, false] {
+        frame(&mut reader, &mut lib, 0.05, vec![button(middle, pressed)]);
+    }
+    assert_eq!(copy(&mut reader, &mut lib).as_deref(), single);
+    let quick = [true, false, true, false].map(|pressed| button(middle, pressed));
+    frame(&mut reader, &mut lib, 1., quick.to_vec());
+    assert_eq!(copy(&mut reader, &mut lib).as_deref(), single);
+    let near = middle + vec2(60., 0.);
+    frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(middle)]);
+    frame(&mut reader, &mut lib, 0.01, vec![button(middle, true)]);
+    frame(&mut reader, &mut lib, 0.01, vec![Event::PointerMoved(near)]);
+    frame(
+        &mut reader,
+        &mut lib,
+        0.01,
+        vec![Event::PointerMoved(middle), button(middle, false)],
+    );
+    frame(&mut reader, &mut lib, 0.01, vec![button(middle, true)]);
+    frame(&mut reader, &mut lib, 0.01, vec![Event::PointerMoved(near)]);
+    frame(&mut reader, &mut lib, 0.01, vec![button(near, false)]);
+    let part = copy(&mut reader, &mut lib).unwrap();
+    assert!(part.starts_with("ests") && "ests here.".starts_with(&part));
+    let edge = find("Row 9 opens", 7);
+    frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(edge)]);
+    for pressed in [true, false, true] {
+        frame(&mut reader, &mut lib, 0.05, vec![button(edge, pressed)]);
+    }
+    let wheel = Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., -3.),
+        modifiers: Modifiers::NONE,
+    };
+    frame(&mut reader, &mut lib, 0.01, vec![wheel]);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(700) {
+        frame(&mut reader, &mut lib, 0.005, vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    frame(&mut reader, &mut lib, 0.01, vec![button(edge, false)]);
+    let part = copy(&mut reader, &mut lib).unwrap();
+    assert!(part.starts_with("opens. Row 9 rests here. Row 9 ends.\nRow 10 opens"));
+    let last = part
+        .trim_end_matches('.')
+        .rsplit([' ', '\n'])
+        .next()
+        .unwrap();
+    let whole = ["Row", "opens", "rests", "here", "ends"].contains(&last);
+    assert!(whole || last.parse::<u8>().is_ok(), "{part}");
+}
+
+#[test]
+fn selecting_beside_a_short_line_stays_in_its_paragraph() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let long = "A long line of quiet words runs beside the river and the old wall";
+    let body = format!("<p>{long}.</p><p>Short one.</p><p>{long} again.</p>");
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut time = 0.;
+    let mut frame = |events: Vec<Event>| {
+        time += 0.6;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, &mut lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let page = frame(vec![]);
+    let areas: Vec<Rect> = ["Chapter One", "Short one."]
+        .iter()
+        .map(|words| {
+            page.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == *words => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        })
+        .collect();
+    for (area, side, expected) in [
+        (areas[1], 40., "one."),
+        (areas[1], 200., "one."),
+        (areas[1], 500., "one."),
+        (areas[0], 150., "One"),
+        (areas[0], -150., "Chapter "),
+    ] {
+        for y in [area.top() + 5., area.center().y, area.bottom() - 5.] {
+            let text = if area == areas[0] {
+                "Chapter "
+            } else {
+                "Short "
+            };
+            let row = page.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with(text) => {
+                    let row = &t.galley.rows[0];
+                    Some(t.pos.x + row.pos.x + row.x_offset(text.len()))
+                }
+                _ => None,
+            });
+            let from = pos2(row.unwrap(), area.center().y);
+            let to = pos2(if side > 0. { area.right() } else { area.left() } + side, y);
+            for event in [
+                Event::PointerMoved(from),
+                Event::PointerButton {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(to),
+                Event::PointerButton {
+                    pos: to,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ] {
+                frame(vec![event]);
+            }
+            let copied = frame(vec![Event::Copy]).platform_output.commands;
+            assert!(
+                matches!(&copied[..], [OutputCommand::CopyText(s)] if s == expected),
+                "{side} {y}: {copied:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_double_click_on_the_card_leaves_the_page_alone() {
+    use crate::library::Passage;
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let line = |n: usize| format!("Garden {n:02} grows slowly beside the wall and the well.");
+    let body: String = (0..60).map(|n| format!("<p>{}</p>", line(n))).collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let long = line(0).chars().count() + 1;
+    let start = 12 + long;
+    let passage = Passage {
+        start,
+        stop: start + long - 1,
+        words: line(1),
+        thoughts: vec![],
+        kept: 0,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![passage])).unwrap();
+    let reader = Reader::open(&mut lib, id).unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.reader = Some(reader);
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Bold",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run = |app: &mut App, events: Vec<Event>| {
+        std::thread::sleep(Duration::from_millis(4));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+        let place = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t)
+                if t.galley.text() == "Done" || t.galley.text().starts_with("Back to ") =>
+            {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        (place, copied)
+    };
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..3 {
+        run(&mut app, vec![]);
+    }
+    app.reader.as_mut().unwrap().think = Some(start);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(450) {
+        run(&mut app, vec![]);
+    }
+    let done = run(&mut app, vec![]).0.unwrap();
+    run(&mut app, vec![Event::PointerMoved(done)]);
+    for pressed in [true, false] {
+        run(&mut app, vec![press(done, pressed)]);
+    }
+    assert!(app.note.is_none());
+    std::thread::sleep(Duration::from_millis(450));
+    for pressed in [true, false] {
+        run(&mut app, vec![]);
+        run(&mut app, vec![press(done, pressed)]);
+    }
+    assert!(app.reader.as_ref().unwrap().bar.is_none());
+    assert_eq!(run(&mut app, vec![Event::Copy]).1, None);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(550) {
+        run(&mut app, vec![]);
+    }
+    for pressed in [true, false, true, false] {
+        run(&mut app, vec![press(done, pressed)]);
+    }
+    let copied = run(&mut app, vec![Event::Copy]).1.unwrap();
+    assert!(line(0).contains(&copied) && !copied.contains([' ', '.']));
+    app.reader = Reader::new(app.lib.as_ref().unwrap(), id, Some(12 + long * 40)).ok();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(550) {
+        run(&mut app, vec![]);
+    }
+    let back = run(&mut app, vec![]).0.unwrap();
+    run(&mut app, vec![Event::PointerMoved(back)]);
+    for pressed in [true, false, true, false] {
+        run(&mut app, vec![press(back, pressed)]);
+    }
+    assert_eq!(run(&mut app, vec![Event::Copy]).1, None);
+    let began = Instant::now();
+    while run(&mut app, vec![]).0.is_some() {
+        assert!(began.elapsed() < Duration::from_secs(3));
+    }
+    assert!(app.reader.as_ref().unwrap().bar.is_none());
 }

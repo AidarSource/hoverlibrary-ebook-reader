@@ -7,7 +7,7 @@ mod reader;
 mod tests;
 mod update;
 use eframe::egui::{text::LayoutJob, *};
-use library::{Change, Library};
+use library::{Change, Library, TODAY};
 #[cfg(any(windows, target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use reader::{Appearance, Reader, THEMES};
@@ -176,6 +176,7 @@ enum Dialog {
     None,
     Folder,
     Delete(i64, String),
+    Remove(i64, usize),
     Leave(bool),
 }
 struct Garden {
@@ -233,9 +234,96 @@ impl Entrance {
     }
 }
 
+struct Note {
+    book: i64,
+    start: usize,
+    thoughts: Vec<(i64, String)>,
+    typed: Option<Instant>,
+    retry: Option<Instant>,
+    fresh: bool,
+    above: Option<bool>,
+    opened: Instant,
+    field: usize,
+    menu: Option<usize>,
+    held: Option<bool>,
+    rolled: bool,
+    reveal: bool,
+    size: Vec2,
+    scroll: (f32, f32, f32, f32, bool),
+    pull: f32,
+    at: Instant,
+    grip: Option<f32>,
+}
+
+impl Note {
+    fn new(lib: &Library, book: i64, start: usize) -> Option<Self> {
+        let today = lib.db.query_row(TODAY, [], |r| r.get(0)).ok()?;
+        let found = lib.books.iter().find(|b| b.id == book)?;
+        let passage = found.passages.iter().find(|p| p.start == start)?;
+        let mut thoughts = passage.thoughts.clone();
+        if thoughts.last().is_none_or(|t| t.0 != today) {
+            thoughts.push((today, String::new()));
+        }
+        Some(Self {
+            book,
+            start,
+            field: thoughts.len() - 1,
+            thoughts,
+            typed: None,
+            retry: None,
+            fresh: true,
+            above: None,
+            opened: Instant::now(),
+            menu: None,
+            held: None,
+            rolled: false,
+            reveal: false,
+            size: Vec2::ZERO,
+            scroll: (0., 0., 0., 0., false),
+            pull: 14.,
+            at: Instant::now(),
+            grip: None,
+        })
+    }
+}
+
+struct Notebook {
+    key: (u32, u32, usize, u64),
+    rows: Vec<(usize, Option<usize>, f32, f32)>,
+    scroll: (f32, f32, f32, f32, bool),
+    pull: f32,
+    at: Instant,
+    grip: Option<f32>,
+    anchor: Option<(i64, Option<usize>, f32)>,
+    slide: Option<(i64, usize, f32, Instant)>,
+}
+
+impl Notebook {
+    fn new() -> Self {
+        Self {
+            key: (0, 0, 0, 0),
+            rows: vec![],
+            scroll: (0., 0., 0., 0., false),
+            pull: 14.,
+            at: Instant::now(),
+            grip: None,
+            anchor: None,
+            slide: None,
+        }
+    }
+}
+
 struct App {
     launch: f32,
     garden: Option<Garden>,
+    notebook: Option<Notebook>,
+    note: Option<Note>,
+    day: (i64, Option<Instant>),
+    marked: Option<i64>,
+    met: i64,
+    later: Vec<Event>,
+    composing: bool,
+    held: bool,
     updates: Option<UpdateCheck>,
     checking: Option<(mpsc::Receiver<UpdateCheck>, bool)>,
     update_notice: Option<(&'static str, Instant)>,
@@ -291,6 +379,14 @@ impl App {
         Self {
             launch: 0.,
             garden: None,
+            notebook: None,
+            note: None,
+            day: (0, None),
+            marked: None,
+            met: 0,
+            later: vec![],
+            composing: false,
+            held: false,
             updates: None,
             checking: None,
             update_notice: None,
@@ -725,6 +821,30 @@ fn main() -> anyhow::Result<()> {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        let Some(lib) = &mut self.lib else { return };
+        if let Some(reader) = &mut self.reader {
+            let _ = reader.save(lib);
+        }
+        if let Some(note) = &self.note
+            && let Some(book) = lib.books.iter().find(|b| b.id == note.book)
+        {
+            let mut list = book.passages.clone();
+            let thoughts: Vec<_> = note
+                .thoughts
+                .iter()
+                .filter(|t| !t.1.trim().is_empty())
+                .map(|t| (t.0, t.1.trim().to_owned()))
+                .collect();
+            if let Some(passage) = list.iter_mut().find(|p| p.start == note.start)
+                && passage.thoughts != thoughts
+            {
+                passage.thoughts = thoughts;
+                let _ = lib.update(note.book, Change::Passages(list));
+            }
+        }
+    }
+
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         if self.reader.is_some() {
             let [r, g, b] = self.look.paper;
@@ -735,34 +855,87 @@ impl eframe::App for App {
         .to_normalized_gamma_f32()
     }
 
-    #[cfg(feature = "isolated")]
     fn raw_input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
-        if self.trial < 3 || !self.home.join("frames").exists() {
-            return;
-        }
-        let now = self.start.elapsed().as_secs_f64();
-        let wheel = self
-            .ticks
-            .last()
-            .is_none_or(|last| (now / 0.12).floor() > (last / 0.12).floor());
-        self.ticks.push(now);
-        if now < 4. {
-            if wheel {
-                raw.events.push(Event::MouseWheel {
-                    unit: MouseWheelUnit::Line,
-                    delta: vec2(0., -1.),
-                    modifiers: Modifiers::NONE,
-                });
+        self.composing &= ctx.wants_keyboard_input();
+        raw.events.retain_mut(|event| match event {
+            Event::Text(text) | Event::Paste(text) => {
+                text.retain(|c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'));
+                !text.is_empty()
             }
-        } else if !self.home.join("frame_times").exists() {
-            let text = self
+            Event::Ime(ImeEvent::Preedit(text)) => {
+                self.composing = !text.is_empty();
+                true
+            }
+            Event::Ime(ImeEvent::Commit(text)) => {
+                text.retain(|c| !matches!(c, '\u{fe0e}' | '\u{fe0f}'));
+                self.composing = false;
+                true
+            }
+            Event::Ime(ImeEvent::Disabled) => {
+                self.composing = false;
+                true
+            }
+            Event::WindowFocused(false) => {
+                self.held = false;
+                true
+            }
+            Event::Key {
+                key: Key::Escape,
+                pressed,
+                ..
+            } => {
+                let again = std::mem::replace(&mut self.held, *pressed);
+                !*pressed || !again && !self.composing
+            }
+            Event::Key { pressed, .. } => !*pressed || !self.composing,
+            _ => true,
+        });
+        let mut events = std::mem::take(&mut self.later);
+        events.append(&mut raw.events);
+        if self.note.is_some()
+            && let Some(n) = events.iter().position(|e| {
+                matches!(
+                    e,
+                    Event::PointerButton { pressed: true, .. }
+                        | Event::Key {
+                            key: Key::Escape | Key::Tab,
+                            pressed: true,
+                            ..
+                        }
+                )
+            })
+            && events.len() > n.max(1)
+        {
+            self.later = events.split_off(n.max(1));
+            ctx.request_repaint();
+        }
+        raw.events = events;
+        #[cfg(feature = "isolated")]
+        if self.trial >= 3 && self.home.join("frames").exists() {
+            let now = self.start.elapsed().as_secs_f64();
+            let wheel = self
                 .ticks
-                .iter()
-                .map(|t| t.to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            fs::write(self.home.join("frame_times"), text).unwrap();
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+                .last()
+                .is_none_or(|last| (now / 0.12).floor() > (last / 0.12).floor());
+            self.ticks.push(now);
+            if now < 4. {
+                if wheel {
+                    raw.events.push(Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta: vec2(0., -1.),
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            } else if !self.home.join("frame_times").exists() {
+                let text = self
+                    .ticks
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                fs::write(self.home.join("frame_times"), text).unwrap();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
     }
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
@@ -882,9 +1055,10 @@ impl eframe::App for App {
                 }
             }
         }
-        let active = self.error.is_empty()
+        let calm = self.error.is_empty()
             && matches!(self.dialog, Dialog::None)
             && self.installing.is_none();
+        let active = calm && (self.note.is_none() || self.reader.is_none());
         let screen = ctx.screen_rect();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         #[cfg(not(target_os = "macos"))]
@@ -1147,7 +1321,7 @@ impl eframe::App for App {
             && !self
                 .reader
                 .as_ref()
-                .is_some_and(|r| !r.dictionary.word.is_empty());
+                .is_some_and(|r| !r.dictionary.word.is_empty() || r.bar.is_some());
         let old = self.look;
         let mut paths = vec![];
         let mut open = None;
@@ -1155,11 +1329,18 @@ impl eframe::App for App {
         let mut folder = None;
         let mut rename = None;
         let mut delete = None;
+        let mut turn = None;
+        let mut reflect: Option<(i64, usize)> = None;
+        let mut visit: Option<(i64, usize)> = None;
+        let mut rest: Option<(i64, usize)> = None;
+        let mut ask: Option<(i64, usize)> = None;
+        let mut remove: Option<(i64, usize)> = None;
+        let mut leave = false;
         let mut quit = false;
         let mut dismiss = false;
         let mut changed = false;
         let leaves = esc && full && !menu && self.naming.is_none();
-        if active && (leaves || ctx.input(|i| i.key_pressed(Key::F11))) {
+        if active && leaves || calm && ctx.input(|i| i.key_pressed(Key::F11)) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
         if closing && let Some(lib) = &mut self.lib {
@@ -1214,6 +1395,299 @@ impl eframe::App for App {
                 self.checking = None;
             }
         }
+        if self
+            .day
+            .1
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+            && let Some(lib) = &self.lib
+        {
+            let today = lib.db.query_row(TODAY, [], |r| r.get(0));
+            self.day = (today.unwrap_or(self.day.0), Some(Instant::now()));
+        }
+        let today = self.day.0;
+        let date = move |day: i64| {
+            let civil = |n: i64| {
+                let days = n + 719468;
+                let era = days.div_euclid(146097);
+                let doe = days.rem_euclid(146097);
+                let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let part = (5 * doy + 2) / 153;
+                let month = if part < 10 { part + 3 } else { part - 9 };
+                (
+                    era * 400 + yoe + i64::from(month <= 2),
+                    month,
+                    doy - (153 * part + 2) / 5 + 1,
+                )
+            };
+            let (year, month, number) = civil(day);
+            let name = [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ][month as usize - 1];
+            if day == today {
+                "Today".to_owned()
+            } else if day == today - 1 {
+                "Yesterday".to_owned()
+            } else if year == civil(today).0 {
+                format!("{number} {name}")
+            } else {
+                format!("{number} {name} {year}")
+            }
+        };
+        let again = ctx.input(|i| {
+            i.pointer.button_double_clicked(PointerButton::Primary)
+                || i.pointer.button_triple_clicked(PointerButton::Primary)
+        }) && self
+            .earlier
+            .zip(origin)
+            .is_some_and(|(a, b)| a.distance(b) < 6.);
+        if let Some(note) = &mut self.note
+            && let Some(last) = note.thoughts.last_mut()
+            && last.0 < today
+        {
+            if last.1.trim().is_empty() {
+                last.0 = today;
+            } else {
+                note.thoughts.push((today, String::new()));
+            }
+        }
+        let written = |text: &str, width: f32| {
+            let mut job = LayoutJob::default();
+            job.append(
+                text,
+                0.,
+                TextFormat {
+                    font_id: FontId::new(17., FontFamily::Name("Inter".into())),
+                    line_height: Some(26.),
+                    valign: Align::Center,
+                    color: Color32::from_rgb(58, 47, 37),
+                    ..Default::default()
+                },
+            );
+            job.wrap.max_width = width;
+            ctx.fonts(|f| f.layout_job(job))
+        };
+        let field =
+            |ui: &mut Ui, note: &mut Note, n: usize, hint: &str, rows: f32| {
+                let ink = Color32::from_rgb(58, 47, 37);
+                let brown = Color32::from_rgb(138, 90, 59);
+                let count = note.thoughts.len();
+                let stamp = (note.book, note.start, note.opened);
+                let key = |n: usize| Id::new(("thought", stamp, n));
+                let id = key(n);
+                let live = calm && !menu;
+                if live && ctx.memory(|m| m.has_focus(id)) {
+                    let back = ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab));
+                    if back || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                        note.field = (n + if back { count - 1 } else { 1 }) % count;
+                        note.reveal = true;
+                        ctx.memory_mut(|m| m.request_focus(key(note.field)));
+                    }
+                }
+                if live && note.fresh && note.field == n {
+                    note.fresh = false;
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+                let v = ui.visuals_mut();
+                v.selection.bg_fill = Color32::from_rgb(221, 190, 156);
+                v.selection.stroke = Stroke::new(1f32, ink);
+                v.text_cursor.stroke = Stroke::new(1f32, ink);
+                v.text_cursor.on_duration = 0.53;
+                v.text_cursor.off_duration = 0.53;
+                v.override_text_color = Some(ink);
+                let width = ui.available_width();
+                let mut quiet = LayoutJob::default();
+                quiet.append(
+                    hint,
+                    0.,
+                    TextFormat {
+                        font_id: FontId::new(17., FontFamily::Name("Inter".into())),
+                        line_height: Some(26.),
+                        valign: Align::Center,
+                        color: Color32::from_rgb(126, 109, 87),
+                        ..Default::default()
+                    },
+                );
+                let earlier = TextEdit::load_state(ctx, id);
+                let text = &mut note.thoughts[n].1;
+                let mut layouter =
+                    |_: &Ui, text: &dyn TextBuffer, width: f32| written(text.as_str(), width);
+                let output = TextEdit::multiline(text)
+                    .id(id)
+                    .font(FontId::new(17., FontFamily::Name("Inter".into())))
+                    .text_color(ink)
+                    .layouter(&mut layouter)
+                    .hint_text(quiet)
+                    .frame(false)
+                    .margin(Margin::ZERO)
+                    .desired_width(width)
+                    .desired_rows(1)
+                    .min_size(vec2(width, rows * 26.))
+                    .char_limit(10_000)
+                    .lock_focus(true)
+                    .interactive(calm)
+                    .show(ui);
+                let edge = output.response.rect.bottom() + 1.;
+                if output.galley_pos.y + output.galley.size().y > edge {
+                    let mut below = ui.clip_rect();
+                    below.min.y = below.min.y.max(edge);
+                    ui.painter().with_clip_rect(below).galley(
+                        output.galley_pos,
+                        output.galley.clone(),
+                        ink,
+                    );
+                }
+                let mut state = output.state.clone();
+                if earlier.is_none() {
+                    state
+                        .cursor
+                        .set_char_range(Some(text::CCursorRange::one(text::CCursor::new(
+                            text.chars().count(),
+                        ))));
+                    state.clone().store(ctx, id);
+                } else if ctx.input(|i| {
+                    i.pointer.button_down(PointerButton::Secondary)
+                        || i.pointer.button_released(PointerButton::Secondary)
+                }) {
+                    state
+                        .cursor
+                        .set_char_range(earlier.as_ref().and_then(|s| s.cursor.char_range()));
+                    state.clone().store(ctx, id);
+                }
+                let chosen = state.cursor.char_range().map_or(0..0, |r| {
+                    let [a, b] = r.sorted_cursors();
+                    a.index..b.index
+                });
+                let picked: String = text.chars().skip(chosen.start).take(chosen.len()).collect();
+                let options = Popup::context_menu(&output.response)
+                    .id(id.with("menu"))
+                    .frame(
+                        Frame::NONE
+                            .fill(Color32::from_rgb(240, 230, 212))
+                            .stroke(Stroke::new(1f32, Color32::from_rgb(203, 187, 160)))
+                            .corner_radius(10)
+                            .inner_margin(5)
+                            .shadow(epaint::Shadow {
+                                offset: [0, 5],
+                                blur: 20,
+                                spread: 0,
+                                color: Color32::from_black_alpha(70),
+                            }),
+                    )
+                    .show(|ui| {
+                        let v = ui.visuals_mut();
+                        v.widgets.hovered.weak_bg_fill = brown;
+                        v.widgets.hovered.fg_stroke.color = CREAM;
+                        v.widgets.hovered.bg_stroke = Stroke::NONE;
+                        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        v.widgets.inactive.fg_stroke.color = ink;
+                        v.widgets.hovered.corner_radius = 6.into();
+                        v.override_text_color = None;
+                        ui.spacing_mut().button_padding = vec2(12., 7.);
+                        ui.set_min_width(170.);
+                        let mut action = None;
+                        for (n, label, enabled) in [
+                            (0, "Cut", !chosen.is_empty()),
+                            (1, "Copy", !chosen.is_empty()),
+                            (2, "Paste", true),
+                            (3, "", true),
+                            (4, "Select All", !text.is_empty()),
+                        ] {
+                            if n == 3 {
+                                ui.add(Separator::default().spacing(10.));
+                            } else if ui
+                                .add_enabled(
+                                    enabled,
+                                    Button::new(RichText::new(label).size(13.))
+                                        .min_size(vec2(170., 0.)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(n);
+                                ui.close();
+                            }
+                        }
+                        action
+                    });
+                let open_menu = options.is_some();
+                let mut changed = output.response.changed();
+                match options.and_then(|o| o.inner) {
+                    Some(0) => {
+                        ctx.copy_text(picked);
+                        *text = text
+                            .chars()
+                            .take(chosen.start)
+                            .chain(text.chars().skip(chosen.end))
+                            .collect();
+                        state.cursor.set_char_range(Some(text::CCursorRange::one(
+                            text::CCursor::new(chosen.start),
+                        )));
+                        state.clone().store(ctx, id);
+                        changed = true;
+                    }
+                    Some(1) => ctx.copy_text(picked),
+                    Some(2) => {
+                        output.response.request_focus();
+                        ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+                    }
+                    Some(4) => {
+                        state.cursor.set_char_range(Some(text::CCursorRange::two(
+                            text::CCursor::new(0),
+                            text::CCursor::new(text.chars().count()),
+                        )));
+                        state.clone().store(ctx, id);
+                    }
+                    _ => {}
+                }
+                if changed {
+                    note.typed.get_or_insert_with(Instant::now);
+                    ctx.request_repaint();
+                }
+                if open_menu {
+                    note.menu = Some(n);
+                } else if note.menu == Some(n) {
+                    note.menu = None;
+                }
+                let focused = ctx.memory(|m| m.has_focus(id));
+                if focused {
+                    note.field = n;
+                }
+                if n + 1 == count
+                    && note.menu.is_none()
+                    && ctx.memory(|m| (0..count).all(|n| !m.has_focus(key(n))))
+                {
+                    note.fresh = true;
+                    if live {
+                        ctx.request_repaint();
+                    }
+                }
+                let shown = focused && std::mem::take(&mut note.reveal);
+                let moved = earlier.is_some_and(|s| s.cursor.char_range() != output.cursor_range);
+                let caret = output
+                    .cursor_range
+                    .filter(|_| focused && (changed || moved || shown))
+                    .map(|range| {
+                        output
+                            .galley
+                            .pos_from_cursor(range.primary)
+                            .translate(output.galley_pos.to_vec2())
+                    });
+                if let Some(caret) = caret {
+                    ui.scroll_to_rect(caret.expand(6.), None);
+                }
+                caret
+            };
         let mut layer = LayerId::background();
         let mut manual = false;
         let mut first_page = false;
@@ -1291,6 +1765,12 @@ impl eframe::App for App {
                         if first_page {
                             back = true;
                         }
+                    }
+                    if let Some(reason) = reader.fault.take() {
+                        self.error = format!("Couldn’t keep this passage\n{reason}");
+                    }
+                    if let Some(start) = reader.think.take() {
+                        reflect = Some((reader.id, start));
                     }
                     if first_page {
                         reader.opened = Instant::now();
@@ -1405,7 +1885,12 @@ impl eframe::App for App {
                                 }
                                 if name == "back" {
                                     let label = ui.painter().layout_no_wrap(
-                                        " Library".into(),
+                                        if self.notebook.is_some() {
+                                            " Notebook"
+                                        } else {
+                                            " Library"
+                                        }
+                                        .into(),
                                         FontId::new(14., FontFamily::Name("Medium".into())),
                                         ink,
                                     );
@@ -1963,7 +2448,9 @@ impl eframe::App for App {
                             .collect()
                     });
                 }
-                let narrow = screen.width() < 1080.;
+                let paged = self.note.is_some() || self.notebook.is_some();
+                let narrow = !paged && screen.width() < 1176.;
+                let beside = screen.width() >= 750.;
                 let header = if narrow { 138. } else { 96. };
                 let drag = ui.interact(
                     Rect::from_min_size(screen.min, vec2(screen.width(), header)),
@@ -1984,6 +2471,1057 @@ impl eframe::App for App {
                     &mut self.levels,
                     true,
                 );
+                if paged {
+                    let place = Rect::from_min_size(screen.min + vec2(26., 9.), vec2(104., 32.));
+                    let response =
+                        ui.interact(place, Id::new(("leave", self.epoch)), Sense::click());
+                    let glow = ctx.animate_bool_with_time_and_easing(
+                        response.id.with("glow"),
+                        response.hovered() && edge_zone.is_none(),
+                        if animate { 0.12 } else { 0. },
+                        emath::easing::cubic_out,
+                    );
+                    let press = ctx.animate_bool_with_time_and_easing(
+                        response.id.with("press"),
+                        response.is_pointer_button_down_on(),
+                        if animate { 0.06 } else { 0. },
+                        emath::easing::cubic_out,
+                    );
+                    let place = Rect::from_center_size(
+                        place.center(),
+                        place.size() * if animate { 1. - 0.035 * press } else { 1. },
+                    );
+                    let p = ui.painter();
+                    if glow > 0. || press > 0. {
+                        p.rect_filled(
+                            place,
+                            9,
+                            Color32::from_rgba_unmultiplied(
+                                103,
+                                65,
+                                33,
+                                (26. * glow + 30. * press).round() as u8,
+                            ),
+                        );
+                    }
+                    let ink = Color32::from_rgb(116, 71, 44);
+                    let label = p.layout_no_wrap(
+                        if self.note.is_some() && self.notebook.is_some() {
+                            "Notebook"
+                        } else {
+                            "Library"
+                        }
+                        .into(),
+                        FontId::new(14., FontFamily::Name("SemiBold".into())),
+                        ink,
+                    );
+                    let at = pos2(place.left() + 13., place.center().y);
+                    p.add(Shape::line(
+                        vec![at + vec2(5.5, -5.5), at, at + vec2(5.5, 5.5)],
+                        Stroke::new(2f32, ink),
+                    ));
+                    p.galley(at + vec2(13., -label.size().y / 2.), label, ink);
+                    if active
+                        && !again
+                        && (tap(response.rect) && edge_zone.is_none() || esc && !full && !menu)
+                        || !paths.is_empty()
+                    {
+                        if self.note.is_some() {
+                            leave = true;
+                        }
+                        if self.note.is_none() || !paths.is_empty() {
+                            turn = self.notebook.is_some().then_some(false);
+                        }
+                    }
+                }
+                if let Some(note) = &mut self.note {
+                    let Some((book, passage)) = lib
+                        .books
+                        .iter()
+                        .find(|b| b.id == note.book)
+                        .and_then(|b| Some((b, b.passages.iter().find(|p| p.start == note.start)?)))
+                    else {
+                        leave = true;
+                        return;
+                    };
+                    let umber = Color32::from_rgb(58, 47, 37);
+                    let dust = Color32::from_rgb(97, 84, 67);
+                    let brown = Color32::from_rgb(138, 90, 59);
+                    let ratio = ctx.pixels_per_point();
+                    let now = Instant::now();
+                    let view = Rect::from_min_max(screen.min + vec2(0., header), screen.max);
+                    let width = 640f32.min(screen.width() - 96.);
+                    let left = ((view.center().x - width / 2.) * ratio).round() / ratio;
+                    let indent = 22.;
+                    let mut quote = vec![];
+                    let mut long = 0.;
+                    for part in passage.words.split('\n') {
+                        let mut job = LayoutJob::default();
+                        job.append(
+                            part,
+                            0.,
+                            TextFormat {
+                                font_id: FontId::new(21., FontFamily::Name("Regular".into())),
+                                line_height: Some(34.),
+                                valign: Align::Center,
+                                color: umber,
+                                ..Default::default()
+                            },
+                        );
+                        job.wrap.max_width = width - indent;
+                        let part = ctx.fonts(|f| f.layout_job(job));
+                        long += if quote.is_empty() { 0. } else { 14. };
+                        let next = long + part.size().y;
+                        quote.push((long, part));
+                        long = next;
+                    }
+                    let last = note.thoughts.len() - 1;
+                    let many = last > 0;
+                    let lead = (view.height() * 0.09).clamp(12., 40.).round();
+                    let mut content = lead + long + 18. + 44. + 34.;
+                    for (n, thought) in note.thoughts.iter().enumerate() {
+                        let tall = written(&thought.1, width - 2. * indent).size().y;
+                        content += if n < last {
+                            20. + written(&thought.1, width - indent).size().y.max(26.) + 22.
+                        } else {
+                            tall.max(52.) + 28. + if many { 24. } else { 0. }
+                        };
+                    }
+                    content += 24. + 34. + if passage.resting { 34. } else { 0. } + 48.;
+                    let most = (content - view.height()).max(0.);
+                    if active && !menu {
+                        ctx.input(|i| {
+                            for event in &i.events {
+                                let step = match event {
+                                    Event::Key {
+                                        key: key @ (Key::PageUp | Key::PageDown),
+                                        pressed: true,
+                                        ..
+                                    } => {
+                                        note.pull = 14.;
+                                        let sign = if *key == Key::PageUp { -1. } else { 1. };
+                                        sign * (view.height() - 68.)
+                                    }
+                                    Event::MouseWheel { unit, delta, .. }
+                                        if hover.is_some_and(|p| view.contains(p))
+                                            && delta.y != 0. =>
+                                    {
+                                        let turn = match unit {
+                                            MouseWheelUnit::Line => delta.y * 120.,
+                                            MouseWheelUnit::Point => delta.y,
+                                            MouseWheelUnit::Page => delta.y * view.height(),
+                                        };
+                                        let fine =
+                                            turn.abs() < 120. || *unit == MouseWheelUnit::Point;
+                                        note.pull = if fine { 70. } else { 14. };
+                                        -turn * if fine { 1. } else { 1.2 }
+                                    }
+                                    _ => continue,
+                                };
+                                if !note.scroll.4 {
+                                    let at = note.scroll.0;
+                                    note.scroll = (at, at, at, at, true);
+                                    note.at = now;
+                                }
+                                note.scroll.1 = ((note.scroll.1 + step) * ratio).round() / ratio;
+                                note.scroll.1 = note.scroll.1.clamp(0., most);
+                            }
+                        });
+                    }
+                    let track = Rect::from_min_max(
+                        pos2(view.right() - 12., view.top() + 3.),
+                        pos2(view.right() - 6., view.bottom() - 3.),
+                    );
+                    let handle = (track.height() * view.height() / content.max(1.))
+                        .clamp(44., track.height().max(44.));
+                    if most > 0. {
+                        let rail = ui.interact(
+                            Rect::from_min_max(pos2(view.right() - 12., view.top()), view.max),
+                            Id::new(("note-bar", note.opened)),
+                            Sense::click_and_drag(),
+                        );
+                        let top =
+                            track.top() + (track.height() - handle) * note.scroll.0 / most;
+                        if rail.drag_started()
+                            && let Some(p) = ctx.input(|i| i.pointer.press_origin())
+                        {
+                            note.grip = Some(if (top..top + handle).contains(&p.y) {
+                                p.y - top
+                            } else {
+                                handle / 2.
+                            });
+                        }
+                        if let (Some(grip), Some(p)) = (note.grip, rail.interact_pointer_pos())
+                            && rail.dragged()
+                        {
+                            let place = ((p.y - grip - track.top())
+                                / (track.height() - handle).max(1.)
+                                * most)
+                                .clamp(0., most);
+                            note.scroll = (place, place, place, place, false);
+                        }
+                        if !rail.dragged() {
+                            note.grip = None;
+                        }
+                        if rail.clicked()
+                            && let Some(p) = rail.interact_pointer_pos()
+                        {
+                            let goal = if p.y < top {
+                                note.scroll.0 - view.height()
+                            } else {
+                                note.scroll.0 + view.height()
+                            }
+                            .clamp(0., most);
+                            if !note.scroll.4 {
+                                let at = note.scroll.0;
+                                note.scroll = (at, goal, at, at, true);
+                                note.at = now;
+                            }
+                            note.scroll.1 = goal;
+                            note.pull = 14.;
+                        }
+                    }
+                    if note.scroll.4 {
+                        let span = now.duration_since(note.at).as_secs_f32().clamp(0.001, 0.04);
+                        note.at = now;
+                        let ease = 1. - (-note.pull * span).exp();
+                        let (place, goal, lead, trail, _) = note.scroll;
+                        let lead = lead + (goal - lead) * ease;
+                        let trail = trail + (lead - trail) * ease;
+                        let stride = (trail - place) * ease;
+                        let least = (24. * span).min((goal - place).abs());
+                        let place = place
+                            + if stride.abs() < least {
+                                least.copysign(goal - place)
+                            } else {
+                                stride
+                            };
+                        note.scroll = (place, goal, lead, trail, true);
+                        if (goal - place).abs() < 0.01
+                            && (lead - goal).abs().max((trail - goal).abs()) < 4.
+                        {
+                            note.scroll = (goal, goal, goal, goal, false);
+                        }
+                        ctx.request_repaint();
+                    }
+                    note.scroll.0 = note.scroll.0.clamp(0., most);
+                    note.scroll.1 = note.scroll.1.clamp(0., most);
+                    if note.scroll.0.round() > 0. {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                pos2(screen.left(), view.top() - 1.),
+                                vec2(screen.width(), 1.),
+                            ),
+                            0,
+                            Color32::from_rgb(205, 190, 164),
+                        );
+                    }
+                    let exact = (view.top() - note.scroll.0) * ratio;
+                    let origin = if note.scroll.4 { exact.floor() } else { exact.round() } / ratio;
+                    let drift = if note.scroll.4 { exact / ratio - origin } else { 0. };
+                    let first = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+                    let p = ui.painter().with_clip_rect(view);
+                    let text = left + indent;
+                    let mut y = origin + lead;
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            pos2(left, y + 5.),
+                            vec2(3., (long - 10.).max(10.)),
+                        ),
+                        1.5,
+                        Color32::from_rgb(217, 151, 59),
+                    );
+                    for (down, part) in quote {
+                        p.galley(pos2(text, y + down), part, umber);
+                    }
+                    y += long + 18.;
+                    let kept = date(passage.kept);
+                    let kept = if passage.kept == today || passage.kept == today - 1 {
+                        kept.to_lowercase()
+                    } else {
+                        kept
+                    };
+                    let source = if book.author.is_empty() {
+                        book.title.clone()
+                    } else {
+                        format!("{}  ·  {}", book.title, book.author)
+                    };
+                    for (line, weight) in
+                        [(source, "Medium"), (format!("Kept {kept}"), "Inter")]
+                    {
+                        let mut job = LayoutJob::simple_singleline(
+                            line,
+                            FontId::new(13., FontFamily::Name(weight.into())),
+                            dust,
+                        );
+                        job.wrap = text::TextWrapping::truncate_at_width(width - indent);
+                        let line = p.layout_job(job);
+                        p.galley(pos2(text, y + 11. - line.size().y / 2.), line, dust);
+                        y += 22.;
+                    }
+                    y += 34.;
+                    let mut caret = None;
+                    for n in 0..=last {
+                        let own = n == last;
+                        if many {
+                            p.text(
+                                pos2(text, y + 8.),
+                                Align2::LEFT_CENTER,
+                                date(note.thoughts[n].0),
+                                FontId::new(12., FontFamily::Name("Medium".into())),
+                                Color32::from_rgb(124, 78, 49),
+                            );
+                            y += if own { 24. } else { 20. };
+                        }
+                        let room = width - if own { 2. * indent } else { indent };
+                        let sheet = p.add(Shape::Noop);
+                        y += if own { 14. } else { 0. };
+                        let mut child = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(Rect::from_min_size(pos2(text, y), vec2(room, 52.)))
+                                .id_salt(("thought", n)),
+                        );
+                        child.set_clip_rect(view);
+                        let hint = if own { "What do you think now?" } else { "" };
+                        let rows = if own { 2. } else { 1. };
+                        caret = field(&mut child, note, n, hint, rows).or(caret);
+                        let tall = written(&note.thoughts[n].1, room)
+                            .size()
+                            .y
+                            .max(rows * 26.);
+                        if own {
+                            p.set(
+                                sheet,
+                                epaint::RectShape::new(
+                                    Rect::from_min_size(
+                                        pos2(left, y - 14.),
+                                        vec2(width, tall + 28.),
+                                    ),
+                                    12,
+                                    Color32::from_rgb(255, 248, 236),
+                                    Stroke::new(1f32, Color32::from_rgb(206, 191, 168)),
+                                    StrokeKind::Inside,
+                                ),
+                            );
+                        }
+                        y += tall + if own { 14. } else { 22. };
+                    }
+                    y += 24.;
+                    let mut x = left;
+                    for (name, label) in [
+                        ("visit", "Open in Book"),
+                        (
+                            "rest",
+                            if passage.resting { "Let It Return" } else { "Let It Rest" },
+                        ),
+                    ] {
+                        let filled = name == "visit";
+                        let ink = if filled { CREAM } else { Color32::from_rgb(116, 71, 44) };
+                        let lettering = FontId::new(14., FontFamily::Name("SemiBold".into()));
+                        let label = p.layout_no_wrap(label.into(), lettering, ink);
+                        let place = Rect::from_min_size(
+                            pos2(x, y),
+                            vec2(label.size().x.ceil() + if filled { 48. } else { 28. }, 34.),
+                        );
+                        x = place.right() + 10.;
+                        let response = ui.interact(
+                            place.intersect(view),
+                            Id::new((name, note.opened)),
+                            Sense::click(),
+                        );
+                        let glow = ctx.animate_bool_with_time_and_easing(
+                            response.id.with("glow"),
+                            response.hovered() && edge_zone.is_none(),
+                            if animate { 0.12 } else { 0. },
+                            emath::easing::cubic_out,
+                        );
+                        let press = ctx.animate_bool_with_time_and_easing(
+                            response.id.with("press"),
+                            response.is_pointer_button_down_on(),
+                            if animate { 0.06 } else { 0. },
+                            emath::easing::cubic_out,
+                        );
+                        let place = Rect::from_center_size(
+                            place.center(),
+                            place.size() * if animate { 1. - 0.035 * press } else { 1. },
+                        );
+                        if filled {
+                            p.rect_filled(place, 17, brown);
+                        }
+                        if glow > 0. || press > 0. {
+                            let tint = if filled { [255, 248, 236] } else { [103, 65, 33] };
+                            p.rect_filled(
+                                place,
+                                if filled { 17 } else { 9 },
+                                Color32::from_rgba_unmultiplied(
+                                    tint[0],
+                                    tint[1],
+                                    tint[2],
+                                    (26. * glow + 30. * press).round() as u8,
+                                ),
+                            );
+                        }
+                        p.galley(place.center() - label.size() / 2., label, ink);
+                        if active
+                            && !menu
+                            && !again
+                            && edge_zone.is_none()
+                            && tap(response.rect)
+                        {
+                            if filled {
+                                visit = Some((note.book, note.start));
+                            } else {
+                                rest = Some((note.book, note.start));
+                            }
+                        }
+                    }
+                    if passage.resting {
+                        p.text(
+                            pos2(text, y + 34. + 20.),
+                            Align2::LEFT_CENTER,
+                            "Resting. It stays in your Notebook.",
+                            FontId::new(13., FontFamily::Name("Inter".into())),
+                            dust,
+                        );
+                    }
+                    let end = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+                    if drift != 0. {
+                        drifts.push((layer, first, end, vec2(0., drift)));
+                    }
+                    if let Some(caret) = caret {
+                        let below = (view.height() * 0.3).min(if note.field == last {
+                            122.
+                        } else {
+                            40.
+                        });
+                        let step = if caret.bottom() > view.bottom() - below {
+                            caret.bottom() - view.bottom() + below
+                        } else if caret.top() < view.top() + 20. {
+                            caret.top() - view.top() - 20.
+                        } else {
+                            0.
+                        };
+                        if step != 0. {
+                            let at = note.scroll.0;
+                            if !note.scroll.4 {
+                                note.scroll = (at, at, at, at, true);
+                                note.at = now;
+                            }
+                            note.scroll.1 = ((at + step).max(0.) * ratio).round() / ratio;
+                            note.pull = 14.;
+                            ctx.request_repaint();
+                        }
+                    }
+                    if most > 0. {
+                        let top =
+                            track.top() + (track.height() - handle) * note.scroll.0 / most;
+                        let thumb =
+                            Rect::from_min_size(pos2(track.left(), top), vec2(6., handle));
+                        let over =
+                            hover.is_some_and(|p| thumb.contains(p)) || note.grip.is_some();
+                        ui.painter().rect_filled(
+                            thumb,
+                            3,
+                            Color32::from_rgba_unmultiplied(58, 47, 37, if over { 150 } else { 90 }),
+                        );
+                    }
+                    if active
+                        && !menu
+                        && ctx.input(|i| {
+                            i.events.iter().any(|e| match e {
+                                Event::Key {
+                                    key: Key::Enter,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } => modifiers.ctrl || modifiers.command,
+                                _ => false,
+                            })
+                        })
+                    {
+                        leave = true;
+                    }
+                    return;
+                }
+                if let Some(notebook) = &mut self.notebook {
+                    let umber = Color32::from_rgb(58, 47, 37);
+                    let dust = Color32::from_rgb(97, 84, 67);
+                    let brown = Color32::from_rgb(138, 90, 59);
+                    let gold = Color32::from_rgb(217, 151, 59);
+                    let sand = Color32::from_rgb(174, 156, 126);
+                    ui.painter().text(
+                        pos2(screen.left() + 39., screen.top() + 62.),
+                        Align2::LEFT_CENTER,
+                        "Notebook",
+                        FontId::new(34., FontFamily::Name("Display".into())),
+                        umber,
+                    );
+                    let view = Rect::from_min_max(screen.min + vec2(16., header), screen.max);
+                    if lib.books.iter().all(|b| b.passages.is_empty()) {
+                        let middle = pos2(view.center().x - 8., view.center().y - 70.);
+                        let p = ui.painter();
+                        p.rect_stroke(
+                            Rect::from_center_size(middle + vec2(0., 1.), vec2(60., 76.)),
+                            9,
+                            Stroke::new(3.5f32, sand),
+                            StrokeKind::Middle,
+                        );
+                        for (y, width, color) in [(-17., 32., sand), (1., 32., gold), (19., 18., sand)] {
+                            p.rect_filled(
+                                Rect::from_min_size(middle + vec2(-16., y - 2.), vec2(width, 4.)),
+                                2,
+                                color,
+                            );
+                        }
+                        p.text(
+                            middle + vec2(0., 73.),
+                            Align2::CENTER_CENTER,
+                            "No Passages Yet",
+                            FontId::new(21., FontFamily::Name("Strong".into())),
+                            umber,
+                        );
+                        p.text(
+                            middle + vec2(0., 102.),
+                            Align2::CENTER_CENTER,
+                            "Select text in a book, then press H to keep it.",
+                            FontId::proportional(14.),
+                            dust,
+                        );
+                        return;
+                    }
+                    let ratio = ctx.pixels_per_point();
+                    let snap = |n: f32| (n * ratio).round() / ratio;
+                    let column = (view.width() - 80.).clamp(240., 760.).floor();
+                    let left = snap(screen.center().x - column / 2.);
+                    let block = |text: &str, face: (&str, f32, f32), color: Color32, most: usize| {
+                        let mut short: String = text.chars().take(most * 240).collect();
+                        if short.len() < text.len() {
+                            short.push('…');
+                        }
+                        let mut job = LayoutJob::default();
+                        job.append(
+                            &short,
+                            0.,
+                            TextFormat {
+                                font_id: FontId::new(face.1, FontFamily::Name(face.0.into())),
+                                line_height: Some(face.2),
+                                valign: Align::Center,
+                                color,
+                                ..Default::default()
+                            },
+                        );
+                        job.wrap = text::TextWrapping {
+                            max_width: column - 92.,
+                            max_rows: most,
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
+                        };
+                        ctx.fonts(|f| f.layout_job(job))
+                    };
+                    let layout = |book: &library::Book, place: Option<usize>| {
+                        let mut pieces = vec![];
+                        let mut rule = 0.;
+                        let mut y = 14.;
+                        if let Some(passage) = place.map(|n| &book.passages[n]) {
+                            let words = block(&passage.words, ("Regular", 17., 27.), umber, 6);
+                            let tall = words.size().y;
+                            pieces.push((vec2(36., y), words, false));
+                            y += tall;
+                            rule = y;
+                            let thought = passage.thoughts.last();
+                            let mut labels = vec![];
+                            if let Some((day, _)) = thought {
+                                labels.push((date(*day), Color32::from_rgb(124, 78, 49), false));
+                            }
+                            if passage.resting {
+                                if thought.is_some() {
+                                    labels.push(("·".into(), dust, true));
+                                }
+                                labels.push(("Resting".into(), dust, true));
+                            }
+                            if !labels.is_empty() {
+                                y += 10.;
+                                let mut x = 36.;
+                                for (text, color, soft) in labels {
+                                    let label = block(&text, ("Medium", 12., 18.), color, 1);
+                                    let wide = label.size().x;
+                                    pieces.push((vec2(x, y), label, soft));
+                                    x += wide + 6.;
+                                }
+                                y += 18.;
+                            }
+                            if let Some((_, text)) = thought {
+                                let text = block(text, ("Inter", 15., 22.), dust, 3);
+                                let tall = text.size().y;
+                                pieces.push((vec2(36., y + 1.), text, false));
+                                y += 1. + tall;
+                            }
+                            y += 14.;
+                        } else {
+                            let title = block(&book.title, ("Strong", 20., 27.), umber, 2);
+                            let tall = title.size().y;
+                            pieces.push((vec2(18., y), title, false));
+                            y += tall;
+                            if !book.author.is_empty() {
+                                let author = block(&book.author, ("Inter", 13., 20.), dust, 1);
+                                pieces.push((vec2(18., y + 1.), author, false));
+                                y += 21.;
+                            }
+                            y += 6.;
+                        }
+                        for (offset, ..) in &mut pieces {
+                            *offset = vec2(snap(offset.x), snap(offset.y));
+                        }
+                        (pieces, snap(rule), snap(y))
+                    };
+                    let key = (column.to_bits(), ratio.to_bits(), self.atlas, lib.version);
+                    if notebook.key != key {
+                        notebook.key = key;
+                        notebook.rows.clear();
+                        if let Some((_, _, _, since)) = &mut notebook.slide {
+                            *since = Instant::now();
+                        }
+                        let mut y = 0.;
+                        for (n, book) in lib.books.iter().enumerate() {
+                            if book.passages.is_empty() {
+                                continue;
+                            }
+                            if y > 0. {
+                                y = snap(y + 26.);
+                            }
+                            let mut order: Vec<_> = (0..book.passages.len()).collect();
+                            order.sort_by_key(|n| book.passages[*n].start);
+                            for place in [None].into_iter().chain(order.into_iter().map(Some)) {
+                                let (_, _, tall) = layout(book, place);
+                                notebook.rows.push((n, place, y, tall));
+                                y = snap(y + tall + 4.);
+                            }
+                        }
+                        let found = notebook.anchor.and_then(|(id, start, offset)| {
+                            let row = notebook.rows.iter().find(|r| {
+                                let book = &lib.books[r.0];
+                                book.id == id && r.1.map(|n| book.passages[n].start) == start
+                            })?;
+                            Some(row.2 + offset.min(row.3) - notebook.scroll.0)
+                        });
+                        if let Some(shift) = found {
+                            let (place, goal, lead, trail, moving) = notebook.scroll;
+                            notebook.scroll =
+                                (place + shift, goal + shift, lead + shift, trail + shift, moving);
+                        }
+                    }
+                    let mut settling = (usize::MAX, 0., 1.);
+                    if let Some((id, start, tall, since)) = notebook.slide {
+                        let t = since.elapsed().as_secs_f32() / 0.2;
+                        let found = notebook.rows.iter().position(|r| {
+                            let book = &lib.books[r.0];
+                            book.id == id && r.1.is_some_and(|n| book.passages[n].start == start)
+                        });
+                        let above = notebook.rows.iter().rposition(|r| {
+                            let book = &lib.books[r.0];
+                            book.id == id && r.1.is_none_or(|n| book.passages[n].start < start)
+                        });
+                        if let Some(n) = found.or(above).filter(|_| animate && t < 1.) {
+                            let left = (1. - t).powi(3);
+                            settling = if found.is_some() {
+                                (n, (tall - notebook.rows[n].3) * left, 1. - left)
+                            } else {
+                                (n, (tall + 4.) * left, 1.)
+                            };
+                            ctx.request_repaint();
+                        } else {
+                            notebook.slide = None;
+                        }
+                    }
+                    let content = notebook.rows.last().map_or(0., |r| r.2 + r.3) + 40.;
+                    let most = (content + settling.1.max(0.) - view.height()).max(0.);
+                    let most = if settling.1 > 0. { most } else { snap(most) };
+                    let now = Instant::now();
+                    if active && !menu {
+                        let page = (view.height() - 80.).max(view.height() / 2.);
+                        ctx.input(|i| {
+                            for event in &i.events {
+                                let (place, goal, ..) = notebook.scroll;
+                                let (goal, pull) = match event {
+                                    Event::Key {
+                                        key,
+                                        pressed: true,
+                                        repeat,
+                                        modifiers,
+                                        ..
+                                    } if !modifiers.alt && !modifiers.ctrl && !modifiers.command => {
+                                        let step = if *repeat { 30. } else { 90. };
+                                        let turn = match key {
+                                            Key::ArrowDown => step,
+                                            Key::ArrowUp => -step,
+                                            Key::Home => -goal,
+                                            Key::End => most - goal,
+                                            Key::PageDown | Key::PageUp | Key::Space
+                                                if *repeat
+                                                    && (goal - place).abs() > view.height() / 4. =>
+                                            {
+                                                continue;
+                                            }
+                                            Key::PageDown => page,
+                                            Key::PageUp => -page,
+                                            Key::Space if modifiers.shift => -page,
+                                            Key::Space => page,
+                                            _ => continue,
+                                        };
+                                        (goal + turn, 14.)
+                                    }
+                                    Event::MouseWheel { unit, delta, .. }
+                                        if hover.is_some_and(|p| view.contains(p)) && delta.y != 0. =>
+                                    {
+                                        let turn = match unit {
+                                            MouseWheelUnit::Line => delta.y * 120.,
+                                            MouseWheelUnit::Point => delta.y,
+                                            MouseWheelUnit::Page => delta.y * view.height(),
+                                        };
+                                        let fine = turn.abs() < 120. || *unit == MouseWheelUnit::Point;
+                                        (
+                                            goal - turn * if fine { 1. } else { 1.2 },
+                                            if fine { 70. } else { 14. },
+                                        )
+                                    }
+                                    _ => continue,
+                                };
+                                if !notebook.scroll.4 {
+                                    notebook.scroll.2 = place;
+                                    notebook.scroll.3 = place;
+                                    notebook.at = now;
+                                }
+                                notebook.scroll.1 = goal.clamp(0., most);
+                                notebook.scroll.4 = true;
+                                notebook.pull = pull;
+                            }
+                        });
+                    }
+                    let track = Rect::from_min_max(
+                        pos2(view.right() - 12., view.top() + 3.),
+                        pos2(view.right() - 6., view.bottom() - 3.),
+                    );
+                    let handle = (track.height() * view.height() / content)
+                        .clamp(44., track.height().max(44.));
+                    if most > 0. {
+                        let rail = ui.interact(
+                            Rect::from_min_max(pos2(view.right() - 12., view.top()), view.max),
+                            Id::new(("notebook-bar", self.epoch)),
+                            Sense::click_and_drag(),
+                        );
+                        let place = notebook.scroll.0;
+                        let top = track.top() + (track.height() - handle) * place / most;
+                        if rail.drag_started()
+                            && let Some(p) = ctx.input(|i| i.pointer.press_origin())
+                        {
+                            notebook.grip = Some(if (top..top + handle).contains(&p.y) {
+                                p.y - top
+                            } else {
+                                handle / 2.
+                            });
+                        }
+                        if let (Some(grip), Some(p)) = (notebook.grip, rail.interact_pointer_pos())
+                            && rail.dragged()
+                        {
+                            let place = ((p.y - grip - track.top())
+                                / (track.height() - handle).max(1.)
+                                * most)
+                                .clamp(0., most);
+                            notebook.scroll = (place, place, place, place, false);
+                        }
+                        if rail.drag_stopped() {
+                            notebook.grip = None;
+                        }
+                        if rail.clicked()
+                            && let Some(p) = rail.interact_pointer_pos()
+                        {
+                            let turn = if p.y < top { -view.height() } else { view.height() };
+                            if !notebook.scroll.4 {
+                                notebook.scroll = (place, place, place, place, true);
+                                notebook.at = now;
+                            }
+                            notebook.scroll.1 = (place + turn).clamp(0., most);
+                            notebook.pull = 14.;
+                        }
+                    }
+                    notebook.scroll.0 = notebook.scroll.0.clamp(0., most);
+                    notebook.scroll.1 = notebook.scroll.1.clamp(0., most);
+                    if notebook.scroll.4 {
+                        let span = now
+                            .duration_since(notebook.at)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.04);
+                        notebook.at = now;
+                        let ease = 1. - (-notebook.pull * span).exp();
+                        let (place, goal, lead, trail, _) = notebook.scroll;
+                        let rest = snap(goal);
+                        let lead = lead + (rest - lead) * ease;
+                        let trail = trail + (lead - trail) * ease;
+                        let stride = (trail - place) * ease;
+                        let least = (24. * span).min((rest - place).abs());
+                        let place = place
+                            + if stride.abs() < least {
+                                least.copysign(rest - place)
+                            } else {
+                                stride
+                            };
+                        notebook.scroll = if (rest - place).abs() < 0.01
+                            && (lead - rest).abs().max((trail - rest).abs()) < 4.
+                        {
+                            (rest, goal, rest, rest, false)
+                        } else {
+                            (place, goal, lead, trail, true)
+                        };
+                        ctx.request_repaint();
+                    }
+                    let (scrolled, _, _, _, moving) = notebook.scroll;
+                    if scrolled.round() > 0. {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                pos2(screen.left(), view.top() - 1.),
+                                vec2(screen.width(), 1.),
+                            ),
+                            0,
+                            Color32::from_rgb(205, 190, 164),
+                        );
+                    }
+                    let pointer = hover
+                        .filter(|p| active && !menu && view.contains(*p) && edge_zone.is_none());
+                    let clickable = active && !menu && edge_zone.is_none();
+                    let still = origin.zip(released).is_some_and(|(a, b)| {
+                        a.distance(b) < 8. && view.contains(a) && view.contains(b)
+                    });
+                    let painter = ui.painter().with_clip_rect(view);
+                    let layer = ui.layer_id();
+                    let from = notebook.rows.partition_point(|r| r.2 + r.3 <= scrolled);
+                    let visible = notebook
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .skip(from)
+                        .take_while(|(_, r)| r.2 < scrolled + view.height() + 40.);
+                    let mut anchor = None;
+                    let mut chosen = None;
+                    let mut slide = None;
+                    let pulled = settling.1 > 0. && scrolled > 0. && scrolled == most;
+                    for (index, &(n, place, top, tall)) in visible {
+                        let book = &lib.books[n];
+                        let extra = if index > settling.0 { settling.1 } else { 0. };
+                        let gliding = moving || extra != 0. || pulled;
+                        let exact = (view.top() + top + extra - scrolled) * ratio;
+                        let drawn = if gliding { exact.floor() } else { exact.round() } / ratio;
+                        let drift = if gliding { exact / ratio - drawn } else { 0. };
+                        let zone = Rect::from_min_size(pos2(left, drawn), vec2(column, tall));
+                        let first = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+                        let passage = place.map(|n| &book.passages[n]);
+                        let row = (book.id, passage.map(|p| p.start), scrolled - top);
+                        anchor.get_or_insert(row);
+                        let (pieces, rule, _) = layout(book, place);
+                        if let Some(passage) = passage {
+                            let here = (book.id, passage.start);
+                            let dots = Rect::from_min_size(
+                                pos2(zone.right() - 46., zone.top() + 10.),
+                                vec2(34., 28.),
+                            );
+                            let hovered = pointer.is_some_and(|p| zone.contains(p)) && !moving;
+                            let pointed = hovered && pointer.is_some_and(|p| dots.contains(p));
+                            let response = ui.interact(
+                                zone.intersect(view),
+                                Id::new(("passage", here, self.epoch)),
+                                Sense::click(),
+                            );
+                            let response = if hovered {
+                                response.on_hover_cursor(CursorIcon::PointingHand)
+                            } else {
+                                response
+                            };
+                            let toggle = tap(dots) && clickable && still;
+                            if toggle && let Some(p) = released {
+                                ctx.data_mut(|d| d.insert_temp(response.id.with("at"), p));
+                            }
+                            let at = ctx
+                                .data(|d| d.get_temp::<Pos2>(response.id.with("at")))
+                                .unwrap_or(dots.center());
+                            let mut opened = false;
+                            for popup in [
+                                Popup::context_menu(&response).gap(0.).align(RectAlign::BOTTOM_START),
+                                Popup::menu(&response)
+                                    .id(response.id.with("dots"))
+                                    .open_memory(toggle.then_some(SetOpenCommand::Toggle))
+                                    .anchor(PopupAnchor::Position(at))
+                                    .align(RectAlign::BOTTOM_START)
+                                    .gap(0.),
+                            ] {
+                                opened |= popup
+                                    .frame(
+                                        Frame::NONE
+                                            .fill(Color32::from_rgb(240, 230, 212))
+                                            .stroke(Stroke::new(1f32, Color32::from_rgb(203, 187, 160)))
+                                            .corner_radius(10)
+                                            .inner_margin(5)
+                                            .shadow(epaint::Shadow {
+                                                offset: [0, 5],
+                                                blur: 20,
+                                                spread: 0,
+                                                color: Color32::from_black_alpha(70),
+                                            }),
+                                    )
+                                    .show(|ui| {
+                                        let v = ui.visuals_mut();
+                                        v.widgets.hovered.weak_bg_fill = brown;
+                                        v.widgets.hovered.fg_stroke.color = CREAM;
+                                        v.widgets.hovered.bg_stroke = Stroke::NONE;
+                                        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                        v.widgets.inactive.fg_stroke.color = umber;
+                                        v.widgets.hovered.corner_radius = 6.into();
+                                        v.override_text_color = None;
+                                        ui.spacing_mut().button_padding = vec2(12., 7.);
+                                        ui.set_min_width(170.);
+                                        for (label, action) in [
+                                            ("Open in Book", 0),
+                                            ("Reflect", 1),
+                                            ("Copy", 2),
+                                            ("", 5),
+                                            (
+                                                if passage.resting {
+                                                    "Let It Return"
+                                                } else {
+                                                    "Let It Rest"
+                                                },
+                                                3,
+                                            ),
+                                            (
+                                                if passage.thoughts.is_empty() {
+                                                    "Remove Passage"
+                                                } else {
+                                                    "Remove Passage…"
+                                                },
+                                                4,
+                                            ),
+                                        ] {
+                                            if action == 5 {
+                                                ui.add(Separator::default().spacing(10.));
+                                                continue;
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::new(RichText::new(label).size(13.))
+                                                        .min_size(vec2(170., 0.)),
+                                                )
+                                                .clicked()
+                                            {
+                                                match action {
+                                                    0 => {
+                                                        visit = Some(here);
+                                                        chosen = Some(row);
+                                                    }
+                                                    1 => {
+                                                        reflect = Some(here);
+                                                        chosen = Some(row);
+                                                    }
+                                                    2 => ctx.copy_text(format!(
+                                                        "{}\n- {}",
+                                                        passage.words, book.title
+                                                    )),
+                                                    3 => {
+                                                        rest = Some(here);
+                                                        slide = Some((book.id, passage.start, tall, now));
+                                                    }
+                                                    _ => ask = Some(here),
+                                                }
+                                                ui.close();
+                                            }
+                                        }
+                                    })
+                                    .is_some();
+                            }
+                            if tap(zone) && !tap(dots) && clickable && !again && still {
+                                visit = Some(here);
+                                chosen = Some(row);
+                            }
+                            let glow = ctx.animate_bool_with_time_and_easing(
+                                response.id.with("glow"),
+                                hovered || opened,
+                                if animate { 0.12 } else { 0. },
+                                emath::easing::cubic_out,
+                            );
+                            if glow > 0. {
+                                let swell = if index == settling.0 { settling.1 } else { 0. };
+                                painter.add(
+                                    epaint::RectShape::filled(
+                                        Rect::from_min_size(zone.min, zone.size() + vec2(0., swell)),
+                                        14,
+                                        Color32::from_rgb(240, 230, 212).gamma_multiply(glow),
+                                    )
+                                    .with_round_to_pixels(swell == 0.),
+                                );
+                                if pointed {
+                                    painter.rect_filled(
+                                        Rect::from_min_size(dots.min + vec2(3.5, 3.), vec2(27., 22.)),
+                                        11,
+                                        Color32::from_rgb(217, 203, 178),
+                                    );
+                                }
+                                for step in 0..3 {
+                                    painter.circle_filled(
+                                        dots.min + vec2(11.5 + step as f32 * 5.5, 14.),
+                                        1.6,
+                                        if pointed { umber } else { dust }.gamma_multiply(glow),
+                                    );
+                                }
+                            }
+                            let (old, new) = if passage.resting {
+                                (gold, sand)
+                            } else {
+                                (sand, gold)
+                            };
+                            painter.add(
+                                epaint::RectShape::filled(
+                                    Rect::from_min_max(
+                                        zone.min + vec2(18., 18.),
+                                        zone.min + vec2(21., rule - 4.),
+                                    ),
+                                    1.5,
+                                    if index == settling.0 {
+                                        old.lerp_to_gamma(new, settling.2)
+                                    } else {
+                                        new
+                                    },
+                                )
+                                .with_round_to_pixels(false),
+                            );
+                        }
+                        for (offset, galley, soft) in pieces {
+                            let mut text = epaint::TextShape::new(zone.min + offset, galley, umber);
+                            if soft && index == settling.0 {
+                                text.opacity_factor = settling.2;
+                            }
+                            painter.add(text);
+                        }
+                        let last = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+                        if drift != 0. {
+                            drifts.push((layer, first, last, vec2(0., drift)));
+                        }
+                    }
+                    if chosen.is_some() {
+                        notebook.scroll = (scrolled, scrolled, scrolled, scrolled, false);
+                    }
+                    notebook.anchor = chosen.or(anchor);
+                    if slide.is_some() {
+                        notebook.slide = slide;
+                    }
+                    if most > 0. {
+                        let top = track.top() + (track.height() - handle) * scrolled / most;
+                        let thumb = Rect::from_min_size(pos2(track.left(), top), vec2(6., handle));
+                        let over = hover.is_some_and(|p| thumb.contains(p)) || notebook.grip.is_some();
+                        ui.painter().rect_filled(
+                            thumb,
+                            3,
+                            Color32::from_rgba_unmultiplied(58, 47, 37, if over { 150 } else { 90 }),
+                        );
+                    }
+                    return;
+                }
                 if self.launch < Entrance::DURATION {
                     self.launch = if !animate || !active || ctx.input(|i| {
                         i.pointer.any_pressed() || !i.raw.dropped_files.is_empty()
@@ -2087,10 +3625,14 @@ impl eframe::App for App {
                 } else {
                     "Check for updates"
                 };
-                let right = if narrow { screen.right() - 40. } else { screen.right() - 340. };
+                let right = if narrow { screen.right() - 40. } else { screen.right() - 444. };
                 let y = screen.top() + if narrow { 107. } else { 61. };
                 let check = Rect::from_center_size(pos2(right - 88., y), vec2(176., 34.));
-                let update = Rect::from_center_size(pos2(check.left() - 102., y), vec2(176., 42.));
+                let wide = if screen.width() < 600. { 148. } else { 176. };
+                let update = Rect::from_center_size(
+                    pos2(check.left() - 14. - wide / 2., y),
+                    vec2(wide, 42.),
+                );
                 ui.painter().text(
                     pos2(if available.is_some() { update.left() - 18. } else { check.left() - 12. }, y),
                     Align2::RIGHT_CENTER,
@@ -2102,6 +3644,17 @@ impl eframe::App for App {
                 for (name, place) in [
                     ("check", check),
                     ("update", update),
+                    (
+                        "notebook",
+                        if beside {
+                            Rect::from_min_size(
+                                pos2(screen.right() - 432., screen.top() + 44.),
+                                vec2(96., 34.),
+                            )
+                        } else {
+                            Rect::from_min_size(pos2(screen.left() + 26., y - 17.), vec2(94., 34.))
+                        },
+                    ),
                     (
                         "folder",
                         Rect::from_min_size(
@@ -2219,7 +3772,7 @@ impl eframe::App for App {
                         p.text(
                             place.center(),
                             Align2::CENTER_CENTER,
-                            "Library Folder…",
+                            if name == "notebook" { "Notebook" } else { "Library Folder…" },
                             lettering,
                             Color32::from_rgb(116, 71, 44),
                         );
@@ -2227,6 +3780,8 @@ impl eframe::App for App {
                     if tap(response.rect) && active && edge_zone.is_none() {
                         if name == "check" {
                             manual = true;
+                        } else if name == "notebook" {
+                            turn = Some(true);
                         } else if name == "update" {
                             if let Some(version) = available.cloned() && self.checking.is_none() && self.naming.is_none() && !closing {
                                 let wake = ctx.clone();
@@ -2563,17 +4118,52 @@ impl eframe::App for App {
                 }
                 let pointer = hover
                     .filter(|p| active && !menu && view.contains(*p) && edge_zone.is_none());
-                let again = ctx.input(|i| {
-                    i.pointer.button_double_clicked(PointerButton::Primary)
-                        || i.pointer.button_triple_clicked(PointerButton::Primary)
-                }) && self
-                    .earlier
-                    .zip(origin)
-                    .is_some_and(|(a, b)| a.distance(b) < 6.);
                 let held = ctx.input(|i| i.pointer.primary_down());
                 let mut highlighted = None;
                 let mut finish = None;
                 let mut visible = vec![];
+                let mut returned = None;
+                if self.met == 0 {
+                    let last = "SELECT value FROM state WHERE key='met'";
+                    self.met = lib.db.query_row(last, [], |r| r.get(0)).unwrap_or(1);
+                }
+                if wide && room >= 1090. {
+                    let mut due = None;
+                    for (i, book) in lib.books.iter().enumerate() {
+                        for (n, passage) in book.passages.iter().enumerate() {
+                            if passage.seen == today {
+                                returned = Some((i, n));
+                            }
+                            let last = [passage.kept, passage.seen]
+                                .into_iter()
+                                .chain(passage.thoughts.iter().map(|t| t.0))
+                                .filter(|day| *day <= today + 2)
+                                .max()
+                                .unwrap_or(0);
+                            let day = last + if passage.seen == 0 { 7 } else { 30 };
+                            if !passage.resting
+                                && day <= today
+                                && due.is_none_or(|(earliest, _)| day < earliest)
+                            {
+                                due = Some((day, (i, n)));
+                            }
+                        }
+                    }
+                    if returned.is_none()
+                        && self.met != today
+                        && let Some((_, (i, n))) = due
+                    {
+                        returned = Some((i, n));
+                        lib.books[i].passages[n].seen = today;
+                        self.marked = Some(lib.books[i].id);
+                    }
+                }
+                if returned.is_some() {
+                    self.met = today;
+                }
+                let returned = returned.filter(|(i, n)| !lib.books[*i].passages[*n].resting);
+                let aside = returned.map_or(0., |_| ((room - 50.) * 0.34).clamp(340., 460.) + 24.);
+                let across = (room - 50. - aside).min(1100.);
                 ui.set_opacity(1.);
                 let painter = ui.painter().with_clip_rect(view);
                 for (index, book) in lib.books.iter().enumerate() {
@@ -2597,10 +4187,8 @@ impl eframe::App for App {
                     let clickable = active && !menu && editing.is_none() && edge_zone.is_none();
                     visible.push(book.id);
                     let large = wide && index == 0;
-                    let panel = Rect::from_min_size(
-                        item.min + vec2(24., 12.),
-                        vec2((item.width() - 50.).min(1100.), 200.),
-                    );
+                    let panel =
+                        Rect::from_min_size(item.min + vec2(24., 12.), vec2(across, 200.));
                     let zone = if large {
                         panel
                     } else {
@@ -3136,7 +4724,10 @@ impl eframe::App for App {
                             Rect::from_min_size(
                                 item.min
                                     + vec2(172., if book.author.is_empty() { 96. } else { 84. }),
-                                vec2((item.width() - 250.).min(440.), 34.),
+                                vec2(
+                                    (across - if across > 640. { 366. } else { 200. }).min(440.),
+                                    34.,
+                                ),
                             )
                         } else {
                             Rect::from_min_size(item.min + vec2(15., 255.), vec2(174., 30.))
@@ -3313,6 +4904,124 @@ impl eframe::App for App {
                         drifts.push((layer, first, last, vec2(entrance.offset, drift)));
                     }
                 }
+                if let Some((i, n)) = returned {
+                    let book = &lib.books[i];
+                    let passage = &book.passages[n];
+                    let card = Rect::from_min_size(
+                        view.min + vec2(48. + across, 12. - scrolled),
+                        vec2((room - 74. - across).min(520.), 200.),
+                    );
+                    if card.bottom() > view.top() - 20. {
+                        let response = ui.interact(
+                            card.intersect(view),
+                            Id::new(("returned", self.epoch)),
+                            Sense::click(),
+                        );
+                        let hovered = pointer.is_some_and(|p| card.contains(p)) && !self.shelf.4;
+                        if hovered {
+                            highlighted = Some(-1);
+                            response.on_hover_cursor(CursorIcon::PointingHand);
+                        }
+                        if tap(card)
+                            && active
+                            && !menu
+                            && !again
+                            && edge_zone.is_none()
+                            && released.is_some_and(|p| view.contains(p))
+                        {
+                            reflect = Some((book.id, passage.start));
+                        }
+                        let lift = self.lifts.get(&-1).copied().unwrap_or(0.);
+                        let exact = (card.top() - lift) * ratio;
+                        let moving = self.shelf.4 || lift != 0.;
+                        let drawn = if moving { exact.floor() } else { exact.round() } / ratio;
+                        let drift = if moving { exact / ratio - drawn } else { 0. };
+                        let card = card.translate(vec2(0., drawn - card.top()));
+                        let layer = ui.layer_id();
+                        let first = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+                        let entrance = Entrance::new(self.launch, 1);
+                        let mut p = painter.clone();
+                        for spread in (1..=14).rev() {
+                            let s = spread as f32;
+                            p.rect_filled(
+                                Rect::from_min_max(
+                                    card.min + vec2(-s, 5. - s),
+                                    card.max + vec2(s, s * 1.3 - 1.),
+                                ),
+                                16. + s,
+                                Color32::from_black_alpha(if spread > 7 && !hovered { 2 } else { 3 }),
+                            );
+                        }
+                        p.rect_filled(
+                            card,
+                            16,
+                            if hovered {
+                                Color32::from_rgb(244, 235, 219)
+                            } else {
+                                Color32::from_rgb(240, 230, 212)
+                            },
+                        );
+                        if entrance.cover < 1. {
+                            p.rect_filled(
+                                card.expand2(vec2(11., 20.)),
+                                0,
+                                WARM.gamma_multiply(1. - entrance.cover),
+                            );
+                        }
+                        p.set_opacity(entrance.label);
+                        let words = passage.words.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let mut job = LayoutJob::single_section(
+                            words,
+                            TextFormat {
+                                font_id: FontId::new(17., FontFamily::Name("Regular".into())),
+                                line_height: Some(25.),
+                                color: umber,
+                                ..Default::default()
+                            },
+                        );
+                        job.wrap = text::TextWrapping {
+                            max_width: card.width() - 60.,
+                            max_rows: 4,
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
+                        };
+                        let quote = p.layout_job(job);
+                        let mut job = LayoutJob::simple_singleline(
+                            book.title.clone(),
+                            FontId::new(12., FontFamily::Name("Medium".into())),
+                            dust,
+                        );
+                        job.wrap = text::TextWrapping::truncate_at_width(card.width() - 44.);
+                        let source = p.layout_job(job);
+                        let tall = quote.size().y;
+                        let top = card.top() + (200. - tall - 58.) / 2.;
+                        p.text(
+                            pos2(card.left() + 22., top + 7.),
+                            Align2::LEFT_CENTER,
+                            "From Your Notebook",
+                            FontId::new(12., FontFamily::Name("SemiBold".into())),
+                            brown,
+                        );
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                pos2(card.left() + 22., top + 28.),
+                                vec2(3., tall - 6.),
+                            ),
+                            1.5,
+                            Color32::from_rgb(217, 151, 59),
+                        );
+                        p.galley(pos2(card.left() + 38., top + 25.), quote, umber);
+                        p.galley(
+                            pos2(card.left() + 22., top + tall + 51. - source.size().y / 2.),
+                            source,
+                            dust,
+                        );
+                        let last = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+                        if drift != 0. || entrance.offset != 0. {
+                            drifts.push((layer, first, last, vec2(entrance.offset, drift)));
+                        }
+                    }
+                }
                 if let Some(done) = finish.take() {
                     self.naming = None;
                     rename = done;
@@ -3366,6 +5075,324 @@ impl eframe::App for App {
                 self.covers.retain(|k, _| visible.contains(k));
             });
 
+        if let Some(note) = &mut self.note
+            && let Some(reader) = &self.reader
+        {
+            let ink = Color32::from_rgb(116, 71, 44);
+            let brown = Color32::from_rgb(138, 90, 59);
+            let ratio = ctx.pixels_per_point();
+            let opening = note.held.is_none();
+            let held = *note
+                .held
+                .get_or_insert_with(|| ctx.input(|i| i.key_down(Key::N)));
+            if held && ctx.input(|i| i.key_down(Key::N)) {
+                let mut echo = false;
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| match e {
+                        Event::Key {
+                            key: Key::N,
+                            pressed: true,
+                            ..
+                        } => {
+                            echo = true;
+                            false
+                        }
+                        Event::Text(_) if echo => {
+                            echo = false;
+                            false
+                        }
+                        _ => true,
+                    })
+                });
+            } else {
+                note.held = Some(false);
+            }
+            let known = self.lib.as_ref().is_some_and(|l| {
+                l.books
+                    .iter()
+                    .any(|b| b.id == note.book && b.passages.iter().any(|p| p.start == note.start))
+            });
+            let margin = 16.;
+            let width = 360f32.min(screen.width() - 32.);
+            let inner = width - 2. * margin;
+            let many = note.thoughts.len() > 1;
+            let body: f32 = note
+                .thoughts
+                .iter()
+                .enumerate()
+                .map(|(n, t)| {
+                    let gap = if n > 0 { 14. } else { 0. };
+                    let label = if many { 20. } else { 0. };
+                    gap + label + written(&t.1, inner).size().y.max(26.)
+                })
+                .sum();
+            let foot = 46.;
+            let ceiling = screen.top() + 56.;
+            let floor = screen.bottom() - 28.;
+            let most = (screen.height() * 0.6).max(200.).min(floor - ceiling);
+            let natural = body + 2. * margin + foot;
+            let spot = reader.spot.filter(|r| r.is_positive());
+            let (over, under) = spot.map_or((0., 0.), |r| {
+                (r.top() - 12. - ceiling, floor - r.bottom() - 12.)
+            });
+            if note.size != screen.size() || note.above.is_none() {
+                let wish = (natural + 52.).min(most);
+                note.size = screen.size();
+                note.above = spot.map(|_| under < wish && (over >= wish || over > under));
+            }
+            let above = note.above == Some(true);
+            let room = if above { over } else { under };
+            let cap = most.min(if room >= 180. { room } else { most });
+            let height = natural.min(cap);
+            let x = spot
+                .map_or(screen.center().x - width / 2., |r| r.left())
+                .min(screen.right() - 16. - width)
+                .max(screen.left() + 16.);
+            let y = |tall: f32| {
+                let y = match spot {
+                    None => floor - 20. - tall,
+                    Some(r) if above => r.top() - 12. - tall,
+                    Some(r) => r.bottom() + 12.,
+                };
+                (y.min(floor - tall).max(ceiling) * ratio).round() / ratio
+            };
+            let card = Rect::from_min_size(
+                pos2((x * ratio).round() / ratio, y(height)),
+                vec2(width, height),
+            );
+            let rolls = natural > height + 0.5;
+            let rolled = std::mem::replace(&mut note.rolled, rolls);
+            if rolls && !rolled && !opening {
+                note.reveal = true;
+            }
+            let stamp = note.opened;
+            let age = stamp.elapsed();
+            let deep = LayerId::new(Order::Foreground, Id::new("note"));
+            let first = ctx.graphics(|g| g.get(deep).map_or(0, |l| l.next_idx().0));
+            let grown = Area::new(deep.id)
+                .order(Order::Foreground)
+                .fixed_pos(card.min)
+                .constrain(false)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    ui.set_clip_rect(screen);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    let back = ui.painter().add(Shape::Noop);
+                    ui.allocate_rect(card, Sense::click_and_drag());
+                    let column = Rect::from_min_size(
+                        card.min + Vec2::splat(margin),
+                        vec2(inner, height - 2. * margin - foot),
+                    );
+                    let mut child =
+                        ui.new_child(UiBuilder::new().max_rect(column).id_salt("thoughts"));
+                    child.set_clip_rect(Rect::from_min_size(
+                        column.min - Vec2::splat(4.),
+                        vec2(inner + 8., cap - 2. * margin - foot + 8.),
+                    ));
+                    let mut write = |ui: &mut Ui| {
+                        for n in 0..note.thoughts.len() {
+                            if n > 0 {
+                                ui.add_space(14.);
+                            }
+                            if many {
+                                let (at, _) =
+                                    ui.allocate_exact_size(vec2(inner, 20.), Sense::hover());
+                                ui.painter().text(
+                                    pos2(at.left(), at.top() + 8.),
+                                    Align2::LEFT_CENTER,
+                                    date(note.thoughts[n].0),
+                                    FontId::new(12., FontFamily::Name("Medium".into())),
+                                    brown,
+                                );
+                            }
+                            let own = n + 1 == note.thoughts.len();
+                            field(ui, note, n, if own { "Add a thought…" } else { "" }, 1.);
+                        }
+                    };
+                    if rolls {
+                        let scroll = ScrollArea::vertical()
+                            .id_salt(("note-scroll", stamp))
+                            .max_height(column.height())
+                            .auto_shrink(false);
+                        let scroll = if rolled {
+                            scroll
+                        } else {
+                            scroll.vertical_scroll_offset(if opening {
+                                body - column.height()
+                            } else {
+                                0.
+                            })
+                        };
+                        let v = child.visuals_mut();
+                        v.extreme_bg_color = Color32::TRANSPARENT;
+                        for state in [
+                            &mut v.widgets.inactive,
+                            &mut v.widgets.hovered,
+                            &mut v.widgets.active,
+                        ] {
+                            state.fg_stroke.color = brown;
+                            state.bg_fill = brown;
+                        }
+                        let out = scroll.show(&mut child, |ui| write(ui));
+                        let offset = out.state.offset.y;
+                        let rest = out.content_size.y - offset - column.height();
+                        for (edge, hidden, way) in [
+                            (column.top() - 4., offset, 1.),
+                            (column.bottom() + 4., rest, -1.),
+                        ] {
+                            let veil = Color32::from_rgb(251, 247, 239)
+                                .gamma_multiply((hidden / 12.).clamp(0., 1.));
+                            let mut mesh = Mesh::default();
+                            for (y, color) in
+                                [(edge, veil), (edge + 16. * way, Color32::TRANSPARENT)]
+                            {
+                                mesh.colored_vertex(pos2(column.left() - 4., y), color);
+                                mesh.colored_vertex(pos2(column.right() + 4., y), color);
+                            }
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(1, 2, 3);
+                            ui.painter().add(mesh);
+                        }
+                    } else {
+                        write(&mut child);
+                    }
+                    let tall = if rolls {
+                        height
+                    } else {
+                        (child.min_rect().height() + 2. * margin + foot).min(cap)
+                    };
+                    let card = Rect::from_min_size(card.min, vec2(width, tall));
+                    let line = card.bottom() - foot;
+                    let erase = if note.thoughts.iter().any(|t| !t.1.trim().is_empty()) {
+                        "Remove Passage…"
+                    } else {
+                        "Remove Passage"
+                    };
+                    for (name, label) in [("remove", erase), ("done", "Done")] {
+                        let lettering = FontId::new(14., FontFamily::Name("SemiBold".into()));
+                        let label = ui.painter().layout_no_wrap(label.into(), lettering, ink);
+                        let size = vec2(label.size().x.ceil() + 24., 32.);
+                        let place = Rect::from_min_size(
+                            if name == "done" {
+                                pos2(card.right() - 6. - size.x, line + 6.)
+                            } else {
+                                pos2(card.left() + 4., line + 6.)
+                            },
+                            size,
+                        );
+                        let response =
+                            ui.interact(place, Id::new((name, note.opened)), Sense::click());
+                        let glow = ctx.animate_bool_with_time_and_easing(
+                            response.id.with("glow"),
+                            response.hovered(),
+                            if animate { 0.12 } else { 0. },
+                            emath::easing::cubic_out,
+                        );
+                        let press = ctx.animate_bool_with_time_and_easing(
+                            response.id.with("press"),
+                            response.is_pointer_button_down_on(),
+                            if animate { 0.06 } else { 0. },
+                            emath::easing::cubic_out,
+                        );
+                        let place = Rect::from_center_size(
+                            place.center(),
+                            place.size() * if animate { 1. - 0.035 * press } else { 1. },
+                        );
+                        if glow > 0. || press > 0. {
+                            ui.painter().rect_filled(
+                                place,
+                                9,
+                                Color32::from_rgba_unmultiplied(
+                                    103,
+                                    65,
+                                    33,
+                                    (26. * glow + 30. * press).round() as u8,
+                                ),
+                            );
+                        }
+                        ui.painter()
+                            .galley(place.center() - label.size() / 2., label, ink);
+                        if calm && !menu && !again && tap(response.rect) {
+                            if name == "done" {
+                                leave = true;
+                            } else {
+                                ask = Some((note.book, note.start));
+                            }
+                        }
+                    }
+                    let mut shapes = vec![];
+                    for (offset, blur, alpha) in [(18, 40, 36), (2, 4, 15)] {
+                        shapes.push(Shape::from(
+                            epaint::Shadow {
+                                offset: [0, offset],
+                                blur,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(60, 40, 10, alpha),
+                            }
+                            .as_shape(card, 14),
+                        ));
+                    }
+                    shapes.push(Shape::from(epaint::RectShape::new(
+                        card,
+                        14,
+                        Color32::from_rgb(251, 247, 239),
+                        Stroke::new(1f32, Color32::from_rgb(232, 224, 206)),
+                        StrokeKind::Inside,
+                    )));
+                    ui.painter().set(back, Shape::Vec(shapes));
+                    tall
+                })
+                .inner;
+            let shift = vec2(0., y(grown) - card.top());
+            if shift.y != 0. {
+                ctx.graphics_mut(|g| {
+                    let list = g.entry(deep);
+                    for index in first..list.next_idx().0 {
+                        list.mutate_shape(layers::ShapeIdx(index), |clipped| {
+                            clipped.clip_rect = clipped.clip_rect.translate(shift);
+                            clipped.shape.translate(shift);
+                        });
+                    }
+                });
+                ctx.request_repaint();
+            }
+            let outside = |p: Pos2| !card.contains(p);
+            let twice = age < Duration::from_millis(400)
+                && self
+                    .earlier
+                    .zip(origin)
+                    .is_some_and(|(a, b)| a.distance(b) < 6.);
+            if !known
+                || calm
+                    && !menu
+                    && (esc
+                        || ctx.input(|i| {
+                            i.events.iter().any(|e| match e {
+                                Event::Key {
+                                    key: Key::Enter,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } => modifiers.ctrl || modifiers.command,
+                                Event::PointerButton {
+                                    pos,
+                                    button: PointerButton::Primary,
+                                    pressed: true,
+                                    ..
+                                } => outside(*pos) && edge_zone.is_none() && !twice,
+                                Event::MouseWheel { delta, .. } => {
+                                    delta.y != 0.
+                                        && hover.is_none_or(outside)
+                                        && age > Duration::from_millis(300)
+                                }
+                                _ => false,
+                            })
+                        }))
+            {
+                leave = true;
+            }
+        }
+
         if let Some((_, requested)) = &mut self.checking {
             *requested |= manual;
         } else if (manual || self.updates.is_none()) && self.installing.is_none() && !closing {
@@ -3415,11 +5442,31 @@ impl eframe::App for App {
         let choose_text = "Select an empty folder to save your imported books.\nIf you’ve used HoverLibrary before,\nyou can also open your existing library.";
         let change_text =
             "Copy your books and progress to an empty folder\nor open an existing library.";
-        let delete_text = "This permanently deletes the library copy and your reading progress. The original file outside the library will not be deleted.";
-        let leave_text = "Cancel to reconnect the library and try again. Leaving now loses the latest reading position.";
+        let delete_text = if let Dialog::Delete(id, _) = &self.dialog
+            && let Some(lib) = &self.lib
+            && lib
+                .books
+                .iter()
+                .any(|b| b.id == *id && !b.passages.is_empty())
+        {
+            "This permanently deletes the library copy, your reading progress and the passages you kept from this book. The original file outside the library will not be deleted."
+        } else {
+            "This permanently deletes the library copy and your reading progress. The original file outside the library will not be deleted."
+        };
+        let unsaved = self.note.as_ref().is_some_and(|n| n.typed.is_some());
+        let leave_text = if unsaved {
+            "Cancel to reconnect the library and try again. Leaving now loses your latest words."
+        } else {
+            "Cancel to reconnect the library and try again. Leaving now loses the latest reading position."
+        };
         let alert: Option<(String, String, Option<&str>, &str, bool)> = match &self.dialog {
             Dialog::Leave(_) => Some((
-                "Couldn’t save your place".into(),
+                if unsaved {
+                    "Couldn’t save your thought"
+                } else {
+                    "Couldn’t save your place"
+                }
+                .into(),
                 if self.error.is_empty() {
                     leave_text.into()
                 } else {
@@ -3469,6 +5516,13 @@ impl eframe::App for App {
                     true,
                 ))
             }
+            Dialog::Remove(..) => Some((
+                "Remove this passage?".into(),
+                "This permanently deletes the highlight and your thoughts about it.".into(),
+                None,
+                "Remove",
+                true,
+            )),
             Dialog::None => None,
         };
         if let Some((question, details, cancel_text, agree, danger)) = alert {
@@ -3847,6 +5901,7 @@ impl eframe::App for App {
                 match &self.dialog {
                     Dialog::Leave(close) => {
                         self.reader = None;
+                        self.note = None;
                         quit = *close;
                         dismiss = true;
                         self.error.clear();
@@ -3863,6 +5918,7 @@ impl eframe::App for App {
                         folder = picker.pick_folder();
                     }
                     Dialog::Delete(id, _) => delete = Some(*id),
+                    Dialog::Remove(id, start) => remove = Some((*id, *start)),
                     Dialog::None => {}
                 }
             } else if rejected {
@@ -3885,6 +5941,10 @@ impl eframe::App for App {
                     Ok(lib) => {
                         self.look = Appearance::new(&lib);
                         self.lib = Some(lib);
+                        self.notebook = None;
+                        self.note = None;
+                        self.marked = None;
+                        self.met = 0;
                         self.covers.clear();
                         self.selected = None;
                         self.lettered = false;
@@ -3911,6 +5971,185 @@ impl eframe::App for App {
                     changed = true;
                 }
                 ctx.request_repaint();
+            }
+            let leaving = leave || closing || visit.is_some() || ask.is_some() || rest.is_some();
+            let wait = self
+                .note
+                .as_ref()
+                .filter(|_| !matches!(self.dialog, Dialog::Leave(_)))
+                .and_then(|note| {
+                    let now = Instant::now();
+                    let due = note.typed? + Duration::from_secs(1);
+                    Some(
+                        due.max(note.retry.unwrap_or(now))
+                            .saturating_duration_since(now),
+                    )
+                });
+            if let Some(wait) = wait {
+                ctx.request_repaint_after(wait);
+            }
+            if let Some(note) = &mut self.note
+                && (leaving || wait == Some(Duration::ZERO))
+            {
+                let mut list = lib
+                    .books
+                    .iter()
+                    .find(|b| b.id == note.book)
+                    .map_or(vec![], |b| b.passages.clone());
+                let thoughts: Vec<_> = note
+                    .thoughts
+                    .iter()
+                    .filter(|t| !t.1.trim().is_empty())
+                    .map(|t| (t.0, t.1.trim().to_owned()))
+                    .collect();
+                let mut saved = Ok(());
+                if let Some(passage) = list.iter_mut().find(|p| p.start == note.start)
+                    && passage.thoughts != thoughts
+                {
+                    passage.thoughts = thoughts;
+                    saved = lib.update(note.book, Change::Passages(list));
+                }
+                if let Err(e) = saved {
+                    note.typed.get_or_insert_with(Instant::now);
+                    let again = Instant::now() + Duration::from_secs(10);
+                    if note.retry.replace(again).is_none() || leaving {
+                        self.error = format!("{e:#}");
+                        self.dialog = Dialog::Leave(closing);
+                        visit = None;
+                        rest = None;
+                        ask = None;
+                        turn = None;
+                        paths.clear();
+                    }
+                    if closing {
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    }
+                    ctx.request_repaint();
+                } else {
+                    note.typed = None;
+                    note.retry = None;
+                }
+                if note.typed.is_none() && (leave || visit.is_some()) {
+                    self.note = None;
+                    if let Some(reader) = &mut self.reader {
+                        reader.noted = None;
+                    } else if visit.is_none() {
+                        self.epoch += 1;
+                        self.lifts.clear();
+                        self.fade_time = 0.2;
+                        self.opening = true;
+                        changed = true;
+                    }
+                }
+            }
+            if let Some((book, start)) = reflect {
+                self.note = Note::new(lib, book, start);
+                if let Some(reader) = &mut self.reader {
+                    reader.noted = self.note.as_ref().map(|n| n.start);
+                } else {
+                    self.epoch += 1;
+                    self.fade_time = 0.24;
+                    self.opening = true;
+                    changed = true;
+                }
+                ctx.request_repaint();
+            }
+            if let Some(shown) = turn {
+                self.notebook = shown.then(Notebook::new);
+                self.epoch += 1;
+                self.fade_time = 0.24;
+                self.opening = true;
+                changed = true;
+            }
+            if let Some((book, start)) = rest {
+                let mut list = lib
+                    .books
+                    .iter()
+                    .find(|b| b.id == book)
+                    .map_or(vec![], |b| b.passages.clone());
+                if let Some(passage) = list.iter_mut().find(|p| p.start == start) {
+                    passage.resting = !passage.resting;
+                    if let Err(e) = lib.update(book, Change::Passages(list)) {
+                        self.error = format!("Couldn’t save this passage\n{e:#}");
+                    }
+                }
+                ctx.request_repaint();
+            }
+            if let Some((book, start)) = ask {
+                if lib.books.iter().any(|b| {
+                    b.id == book
+                        && b.passages
+                            .iter()
+                            .any(|p| p.start == start && !p.thoughts.is_empty())
+                }) {
+                    self.dialog = Dialog::Remove(book, start);
+                } else {
+                    remove = Some((book, start));
+                }
+                ctx.request_repaint();
+            }
+            if let Some((book, start)) = remove {
+                let mut list = lib
+                    .books
+                    .iter()
+                    .find(|b| b.id == book)
+                    .map_or(vec![], |b| b.passages.clone());
+                list.retain(|p| p.start != start);
+                let calm = self.reader.is_none() && self.note.is_none() && !list.is_empty();
+                let gap = self.notebook.as_ref().filter(|_| calm).and_then(|page| {
+                    page.rows.iter().find(|r| {
+                        lib.books.get(r.0).is_some_and(|b| {
+                            let passage = r.1.and_then(|n| b.passages.get(n));
+                            b.id == book && passage.is_some_and(|p| p.start == start)
+                        })
+                    })
+                });
+                let gap = gap.map(|r| r.3);
+                match lib.update(book, Change::Passages(list)) {
+                    Ok(()) => {
+                        let noted = self.note.take().is_some();
+                        if let Some(reader) = &mut self.reader {
+                            reader.noted = None;
+                        } else if let Some((page, tall)) = self.notebook.as_mut().zip(gap) {
+                            page.slide = Some((book, start, tall, Instant::now()));
+                        } else {
+                            self.epoch += u64::from(noted);
+                            self.fade_time = 0.2;
+                            self.opening = noted;
+                            changed = true;
+                        }
+                    }
+                    Err(e) => self.error = format!("Couldn’t remove this passage\n{e:#}"),
+                }
+                dismiss = true;
+            }
+            if let Some(id) = self.marked
+                && (closing
+                    || self.reader.is_none()
+                        && self.launch >= Entrance::DURATION
+                        && self.fade.is_empty()
+                        && !self.shelf.4)
+            {
+                self.marked = None;
+                if let Some(book) = lib.books.iter().find(|b| b.id == id) {
+                    let list = book.passages.clone();
+                    let _ = lib.update(id, Change::Passages(list));
+                }
+                let last = "REPLACE INTO state VALUES('met',?)";
+                let _ = lib.db.execute(last, [self.met]);
+            }
+            if let Some((id, start)) = visit {
+                match Reader::new(lib, id, Some(start)) {
+                    Ok(reader) => {
+                        self.reader = Some(reader);
+                        self.revealed = false;
+                        self.fade_time = 0.24;
+                        self.opening = true;
+                        changed = true;
+                        self.selected = None;
+                    }
+                    Err(e) => self.error = format!("Couldn’t open this book\n{e:#}"),
+                }
             }
             if let Some(id) = open {
                 match Reader::open(lib, id) {
@@ -3999,14 +6238,34 @@ impl eframe::App for App {
                     self.error = format!("Couldn’t add {} books\n{details}", errors.len());
                 }
             }
-            let typed = self.naming.as_ref().map_or("", |n| n.1.as_str());
+            let typed: String = self
+                .naming
+                .iter()
+                .map(|n| n.1.as_str())
+                .chain(
+                    self.note
+                        .iter()
+                        .flat_map(|n| n.thoughts.iter().map(|t| t.1.as_str())),
+                )
+                .collect();
             if changed || !self.lettered || !typed.is_ascii() {
+                let kept: String = lib
+                    .books
+                    .iter()
+                    .filter(|_| changed || !self.lettered)
+                    .flat_map(|b| &b.passages)
+                    .flat_map(|p| {
+                        [p.words.as_str()]
+                            .into_iter()
+                            .chain(p.thoughts.iter().map(|t| t.1.as_str()))
+                    })
+                    .collect();
                 self.lettered = true;
                 let folder = lib.folder.to_string_lossy();
                 let page = self
                     .reader
                     .as_ref()
-                    .filter(|_| open.is_some())
+                    .filter(|_| open.is_some() || visit.is_some())
                     .map_or("", |r| r.src.as_str());
                 #[cfg(windows)]
                 let font_dir = env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"));
@@ -4023,6 +6282,8 @@ impl eframe::App for App {
                         ("segoeui.ttf", '\u{250}'..='\u{36f}'),
                         ("segoeui.ttf", '\u{531}'..='\u{10ff}'),
                         ("seguisym.ttf", '\u{2016}'..='\u{2bff}'),
+                        ("seguisym.ttf", '\u{1f300}'..='\u{1faff}'),
+                        ("seguiemj.ttf", '\u{1f900}'..='\u{1faff}'),
                     ];
                     #[cfg(target_os = "macos")]
                     let fonts = [
@@ -4048,6 +6309,7 @@ impl eframe::App for App {
                             '\u{ac00}'..='\u{d7af}',
                         ),
                         ("truetype/dejavu/DejaVuSans.ttf", '\u{250}'..='\u{2bff}'),
+                        ("truetype/dejavu/DejaVuSans.ttf", '\u{1f300}'..='\u{1faff}'),
                     ];
                     let mut faces = vec![FontId::proportional(13.)];
                     let reading = FontFamily::Name("Regular".into());
@@ -4067,6 +6329,7 @@ impl eframe::App for App {
                         let mut words = page
                             .chars()
                             .chain(typed.chars())
+                            .chain(kept.chars())
                             .chain(folder.chars())
                             .chain(
                                 lib.books

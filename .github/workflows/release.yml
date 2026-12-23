@@ -136,11 +136,15 @@ jobs:
           notes="**Windows 10 and 11:** [HoverLibrary-Windows-Setup.exe]($link/HoverLibrary-Windows-Setup.exe) installs the app. [HoverLibrary-Windows-Portable.zip]($link/HoverLibrary-Windows-Portable.zip) runs without installing."
           if [[ -f HoverLibrary-macOS.zip ]]; then
             packages+=(HoverLibrary-macOS.zip)
-            notes+=$'\n\n'"**macOS (preview):** [HoverLibrary-macOS.zip]($link/HoverLibrary-macOS.zip)"
+            notes+=$'\n\n'"**macOS 11 or newer:** [HoverLibrary-macOS.zip]($link/HoverLibrary-macOS.zip)"
           fi
           if [[ -f HoverLibrary-Linux-x86_64.zip ]]; then
             packages+=(HoverLibrary-Linux-x86_64.zip)
-            notes+=$'\n\n'"**Linux x86-64 (preview):** [HoverLibrary-Linux-x86_64.zip]($link/HoverLibrary-Linux-x86_64.zip)"
+            notes+=$'\n\n'"**Linux x86-64 (beta):** [HoverLibrary-Linux-x86_64.zip]($link/HoverLibrary-Linux-x86_64.zip)"
+          fi
+          changes="$(awk -v head="## $tag" '{ sub(/\r$/, "") } /^## / { on = ($0 == head); next } on' ../CHANGELOG.md)"
+          if [[ -n "$changes" ]]; then
+            notes+=$'\n\n'"**What changed**"$'\n'"$changes"
           fi
           published=true
           present="$(gh release view "$tag" --json assets --jq '.assets[].name')" || published=false

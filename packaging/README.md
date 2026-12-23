@@ -46,7 +46,7 @@ The app trusts the Ed25519 public key in `src/release-public.pem`. Keep its matc
 
 ### Publish from PowerShell 7
 
-Set the new package version in `Cargo.toml` and run `cargo check` to refresh `Cargo.lock`. Commit the release changes on `master`. From the repository root, run these commands to build and check the packages, tag the commit and push it with the tag.
+Set the new package version in `Cargo.toml` and run `cargo check` to refresh `Cargo.lock`. Add a section for the version to `CHANGELOG.md` with a few short lines about what changed. The workflow adds them to the release page below the download links. Commit the release changes on `master`. From the repository root, run these commands to build and check the packages, tag the commit and push it with the tag.
 
 ```powershell
 ./packaging/build.ps1

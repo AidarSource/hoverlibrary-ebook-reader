@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     fs,
     io::Write,
@@ -21,9 +22,23 @@ CREATE TABLE state(key TEXT PRIMARY KEY,value);
 COMMIT;";
 const VOLUME:&str="CREATE TABLE volume.books(digest TEXT PRIMARY KEY,title TEXT NOT NULL,author TEXT NOT NULL,cover BLOB,content TEXT NOT NULL,anchor INTEGER NOT NULL,shift REAL NOT NULL,progress REAL,opened REAL NOT NULL);
 CREATE TABLE volume.pictures(name TEXT PRIMARY KEY,data BLOB NOT NULL);";
+const KEPT: &str = "CREATE TABLE IF NOT EXISTS main.passages(book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,start INTEGER NOT NULL,stop INTEGER NOT NULL,words TEXT NOT NULL,thoughts TEXT NOT NULL,kept INTEGER NOT NULL,seen INTEGER NOT NULL,resting INTEGER NOT NULL,PRIMARY KEY(book,start)) WITHOUT ROWID;";
+const KEPT_VOLUME: &str = "CREATE TABLE IF NOT EXISTS volume.passages(start INTEGER PRIMARY KEY,stop INTEGER NOT NULL,words TEXT NOT NULL,thoughts TEXT NOT NULL,kept INTEGER NOT NULL,seen INTEGER NOT NULL,resting INTEGER NOT NULL) WITHOUT ROWID;";
+const NOTED: &str = "start,stop,words,thoughts,kept,seen,resting";
+pub const TODAY: &str = "SELECT unixepoch('now','localtime','start of day')/86400";
 const FIELDS: &str = "digest,title,author,cover,content,anchor,shift,progress,opened";
 const ORDER: &str = "SELECT id,title,author,progress,digest,opened FROM books ORDER BY id=(SELECT id FROM books WHERE progress IS NOT NULL ORDER BY opened DESC LIMIT 1) DESC,opened DESC";
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Passage {
+    pub start: usize,
+    pub stop: usize,
+    pub words: String,
+    pub thoughts: Vec<(i64, String)>,
+    pub kept: i64,
+    pub seen: i64,
+    pub resting: bool,
+}
 pub struct Book {
     pub id: i64,
     pub title: String,
@@ -32,6 +47,7 @@ pub struct Book {
     pub digest: String,
     pub dir: PathBuf,
     pub file: Option<PathBuf>,
+    pub passages: Vec<Passage>,
     opened: f64,
 }
 pub struct Library {
@@ -39,11 +55,13 @@ pub struct Library {
     pub folder: PathBuf,
     pub books: Vec<Book>,
     pub recovered: Option<PathBuf>,
+    pub version: u64,
 }
 pub enum Change<'a> {
     Open,
     Position(usize, f32, f64),
     Rename(&'a str),
+    Passages(Vec<Passage>),
 }
 struct Names {
     dir: PathBuf,
@@ -188,7 +206,24 @@ impl Library {
                 }
             }
         }
-        let mut volumes = HashMap::<String, (PathBuf, SystemTime)>::new();
+        let read = |r: &rusqlite::Row| -> rusqlite::Result<(bool, Passage)> {
+            let kept = r.get(4)?;
+            let text = r.get::<_, String>(3)?;
+            let thoughts = serde_json::from_str(&text);
+            Ok((
+                thoughts.is_ok(),
+                Passage {
+                    start: r.get(0)?,
+                    stop: r.get(1)?,
+                    words: r.get(2)?,
+                    thoughts: thoughts.unwrap_or_else(|_| vec![(kept, text)]),
+                    kept,
+                    seen: r.get(5)?,
+                    resting: r.get(6)?,
+                },
+            ))
+        };
+        let mut volumes = HashMap::<String, (PathBuf, SystemTime, Vec<(bool, Passage)>)>::new();
         let mut spare = HashMap::new();
         let mut unread = vec![];
         for entry in fs::read_dir(folder)? {
@@ -213,9 +248,27 @@ impl Library {
             let found = Connection::open_with_flags(meta, OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .and_then(|data| {
                     data.execute_batch("PRAGMA trusted_schema=OFF")?;
-                    data.query_row("SELECT digest FROM books", [], |r| r.get::<_, String>(0))
+                    let key =
+                        data.query_row("SELECT digest FROM books", [], |r| r.get::<_, String>(0))?;
+                    let mut kept = vec![];
+                    if data
+                        .prepare("SELECT 1 FROM sqlite_schema WHERE name='passages'")?
+                        .exists([])?
+                    {
+                        data.query_row(
+                            "SELECT total(length(words)+length(thoughts)) FROM passages",
+                            [],
+                            |r| r.get::<_, f64>(0),
+                        )?;
+                        kept = data
+                            .prepare(&format!("SELECT {NOTED} FROM passages ORDER BY start"))?
+                            .query_map([], read)?
+                            .flatten()
+                            .collect();
+                    }
+                    Ok((key, kept))
                 });
-            let Ok(key) = found else {
+            let Ok((key, kept)) = found else {
                 let message = format!(
                     "Couldn’t read the book folder {name}. Close other programs using it or move it out of the library."
                 );
@@ -229,8 +282,8 @@ impl Library {
                     && key.starts_with(suffix),
                 "Invalid book folder {name}"
             );
-            if volumes.get(&key).is_none_or(|(_, last)| changed > *last) {
-                volumes.insert(key, (dir, changed));
+            if volumes.get(&key).is_none_or(|(_, last, _)| changed > *last) {
+                volumes.insert(key, (dir, changed, kept));
             }
         }
         let mut recovered = None;
@@ -246,11 +299,29 @@ impl Library {
         );
         let mut db = Connection::open(&index)?;
         if !fresh
-            && let Err(err) = db.query_row(
-                "SELECT count(*) FROM books a JOIN books b USING(digest) WHERE a.opened>0",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
+            && let Err(err) = db
+                .query_row(
+                    "SELECT count(*) FROM books a JOIN books b USING(digest) WHERE a.opened>0",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .and_then(|_| {
+                    db.query_row(
+                        "SELECT count(*) FROM sqlite_schema WHERE name='passages'",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )
+                })
+                .and_then(|kept| {
+                    if kept {
+                        db.query_row(
+                            "SELECT total(length(words)+length(thoughts)) FROM passages",
+                            [],
+                            |r| r.get::<_, f64>(0),
+                        )?;
+                    }
+                    Ok(())
+                })
             && matches!(
                 err.sqlite_error_code(),
                 Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
@@ -288,7 +359,7 @@ impl Library {
         db.prepare(&format!("SELECT id,{FIELDS} FROM books LIMIT 0"))?;
         db.prepare("SELECT book,name,data FROM pictures LIMIT 0")?;
         db.prepare("SELECT key,value FROM state LIMIT 0")?;
-        for (digest, (dir, _)) in &volumes {
+        for (digest, (dir, ..)) in &volumes {
             if db
                 .prepare("SELECT 1 FROM books WHERE digest=?")?
                 .exists([digest])?
@@ -315,7 +386,7 @@ impl Library {
             db.execute_batch("DETACH volume")?;
         }
         let mut books = vec![];
-        let rows = db
+        let mut rows = db
             .prepare(ORDER)?
             .query_map([], |r| {
                 Ok(Book {
@@ -326,10 +397,69 @@ impl Library {
                     digest: r.get(4)?,
                     dir: PathBuf::new(),
                     file: None,
+                    passages: vec![],
                     opened: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let noted = db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name='passages'")?
+            .exists([])?;
+        let mut healed = vec![];
+        for book in &mut rows {
+            let mut list: Vec<(bool, Passage)> = vec![];
+            if noted {
+                list = db
+                    .prepare_cached(&format!(
+                        "SELECT {NOTED} FROM passages WHERE book=? ORDER BY start"
+                    ))?
+                    .query_map([book.id], read)?
+                    .flatten()
+                    .collect();
+            }
+            if let Some((_, _, stored)) = volumes.get(&book.digest)
+                && (*stored != list || list.windows(2).any(|p| p[1].1.stop <= p[0].1.stop))
+            {
+                list.extend_from_slice(stored);
+                list.sort_by_key(|(sound, p)| (p.start, Reverse(p.stop), !sound));
+                let mut joined: Vec<Passage> = vec![];
+                for (sound, p) in &list {
+                    let Some(whole) = joined
+                        .iter_mut()
+                        .find(|q| q.start <= p.start && p.stop <= q.stop)
+                    else {
+                        joined.push(p.clone());
+                        continue;
+                    };
+                    whole.seen = whole.seen.max(p.seen);
+                    whole.resting |= p.resting;
+                    if !sound && (whole.start, whole.stop) == (p.start, p.stop) {
+                        continue;
+                    }
+                    for thought in &p.thoughts {
+                        if whole.thoughts.contains(thought) {
+                            continue;
+                        }
+                        let begun = whole
+                            .thoughts
+                            .iter_mut()
+                            .filter(|t| {
+                                t.0 == thought.0
+                                    && (t.1.starts_with(&thought.1) || thought.1.starts_with(&t.1))
+                            })
+                            .max_by_key(|t| t.1.len());
+                        match begun {
+                            None => whole.thoughts.push(thought.clone()),
+                            Some(t) if t.1.len() < thought.1.len() => *t = thought.clone(),
+                            _ => {}
+                        }
+                    }
+                    whole.thoughts.sort_by_key(|t| t.0);
+                }
+                healed.push((book.id, joined));
+            }
+            book.passages = list.into_iter().map(|q| q.1).collect();
+        }
         for (message, suffix) in unread {
             ensure!(
                 rows.iter().any(|b| b.digest.starts_with(&suffix)),
@@ -341,7 +471,7 @@ impl Library {
             let stored = volumes.remove(&book.digest);
             let rebuild = stored.is_none();
             let mut dir = stored
-                .map(|(dir, _)| dir)
+                .map(|(dir, ..)| dir)
                 .or_else(|| spare.remove(&book.digest[..12]))
                 .or_else(|| spare.remove(&book.digest))
                 .unwrap_or_else(|| named.dir.clone());
@@ -386,6 +516,13 @@ impl Library {
                     "INSERT INTO volume.pictures SELECT name,data FROM main.pictures WHERE book=?",
                     [book.id],
                 )?;
+                if !book.passages.is_empty() {
+                    db.execute_batch(KEPT_VOLUME)?;
+                    db.execute(
+                        &format!("INSERT INTO volume.passages({NOTED}) SELECT {NOTED} FROM main.passages WHERE book=?"),
+                        [book.id],
+                    )?;
+                }
                 db.execute_batch("DETACH volume")?;
                 if fs::rename(meta, dir.join("metadata.db")).is_ok() {
                     let _ = fs::remove_file(dir.join("metadata.db-journal"));
@@ -422,12 +559,20 @@ impl Library {
             pref.write_all(folder.to_str().context("Invalid folder path")?.as_bytes())?;
             pref.persist(home.join("library.txt"))?;
         }
-        Ok(Self {
+        let mut lib = Self {
             db,
             folder: folder.to_owned(),
             books,
             recovered,
-        })
+            version: 0,
+        };
+        for (id, list) in healed {
+            let _ = lib.update(id, Change::Passages(list.clone()));
+            if let Some(book) = lib.books.iter_mut().find(|b| b.id == id) {
+                book.passages = list;
+            }
+        }
+        Ok(lib)
     }
 
     pub fn import(&mut self, path: &Path) -> Result<i64> {
@@ -553,9 +698,11 @@ impl Library {
                 digest,
                 file: Some(names.dir.join(names.file)),
                 dir: names.dir,
+                passages: vec![],
                 opened: self.books.iter().map(|b| b.opened).fold(0., f64::max) + 1.,
             },
         );
+        self.version += 1;
         Ok(id)
     }
 
@@ -569,34 +716,118 @@ impl Library {
         Local::new(&b.dir)?;
         let meta = b.dir.join("metadata.db");
         Local::new(&meta)?;
-        self.db
-            .execute("ATTACH ? AS volume", [meta.to_string_lossy()])?;
-        let result = (|| -> Result<()> {
-            let tx = self.db.transaction()?;
-            match change {
-                Change::Rename(title) => {
-                    ensure!(!title.trim().is_empty(), "Title cannot be empty");
-                    tx.execute("UPDATE books SET title=? WHERE id=?", params![title, id])?;
-                }
-                Change::Open => {
-                    tx.execute(
+        for last in [false, true] {
+            self.db
+                .execute("ATTACH ? AS volume", [meta.to_string_lossy()])?;
+            let result = (|| -> Result<()> {
+                let tx = self.db.transaction()?;
+                match change {
+                    Change::Rename(title) => {
+                        ensure!(!title.trim().is_empty(), "Title cannot be empty");
+                        tx.execute("UPDATE books SET title=? WHERE id=?", params![title, id])?;
+                    }
+                    Change::Open => {
+                        tx.execute(
                         "UPDATE books SET opened=(SELECT max(?,max(opened)+0.001) FROM books),progress=coalesce(progress,0) WHERE id=?",
                         params![SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64(), id],
                     )?;
-                }
-                Change::Position(anchor, shift, progress) => {
-                    tx.execute(
-                        "UPDATE books SET anchor=?,shift=?,progress=? WHERE id=?",
-                        params![anchor, shift, progress, id],
+                    }
+                    Change::Position(anchor, shift, progress) => {
+                        tx.execute(
+                            "UPDATE books SET anchor=?,shift=?,progress=? WHERE id=?",
+                            params![anchor, shift, progress, id],
+                        )?;
+                    }
+                    Change::Passages(ref list) => {
+                        tx.execute_batch(KEPT)?;
+                        tx.execute_batch(KEPT_VOLUME)?;
+                        for p in b.passages.iter().chain(list) {
+                            tx.prepare_cached(
+                                "DELETE FROM main.passages WHERE book=? AND start=?",
+                            )?
+                            .execute(params![id, p.start])?;
+                            tx.prepare_cached("DELETE FROM volume.passages WHERE start=?")?
+                                .execute([p.start])?;
+                        }
+                        for p in list {
+                            tx.prepare_cached(&format!(
+                                "INSERT INTO main.passages(book,{NOTED}) VALUES(?,?,?,?,?,?,?,?)"
+                            ))?
+                            .execute(params![
+                                id,
+                                p.start,
+                                p.stop,
+                                p.words,
+                                serde_json::to_string(&p.thoughts)?,
+                                p.kept,
+                                p.seen,
+                                p.resting
+                            ])?;
+                        }
+                        tx.execute(
+                        &format!("INSERT OR REPLACE INTO volume.passages({NOTED}) SELECT {NOTED} FROM main.passages WHERE book=?"),
+                        [id],
                     )?;
+                    }
                 }
+                ensure!(tx.execute("UPDATE volume.books SET (title,anchor,shift,progress,opened)=(SELECT title,anchor,shift,progress,opened FROM main.books WHERE id=? AND digest=?) WHERE digest=?",params![id,b.digest,b.digest])?==1,"Metadata does not match this book.");
+                tx.commit()?;
+                Ok(())
+            })();
+            let corrupt = |e: &rusqlite::Error| {
+                matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                )
+            };
+            let damaged = !last
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.downcast_ref().is_some_and(corrupt))
+                && self
+                    .db
+                    .query_row("PRAGMA volume.quick_check(1)", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_or_else(|e| corrupt(&e), |report| report != "ok");
+            self.db.execute_batch("DETACH volume")?;
+            if !damaged {
+                result?;
+                break;
             }
-            ensure!(tx.execute("UPDATE volume.books SET (title,anchor,shift,progress,opened)=(SELECT title,anchor,shift,progress,opened FROM main.books WHERE id=? AND digest=?) WHERE digest=?",params![id,b.digest,b.digest])?==1,"Metadata does not match this book.");
-            tx.commit()?;
-            Ok(())
-        })();
-        self.db.execute_batch("DETACH volume")?;
-        result?;
+            let temp = tempdir_in(&self.folder)?;
+            let fresh = temp.path().join("metadata.db");
+            self.db
+                .execute("ATTACH ? AS volume", [fresh.to_string_lossy()])?;
+            let built = (|| -> Result<()> {
+                self.db.execute_batch(VOLUME)?;
+                self.db.execute(
+                    &format!("INSERT INTO volume.books SELECT {FIELDS} FROM main.books WHERE id=?"),
+                    [id],
+                )?;
+                self.db.execute(
+                    "INSERT INTO volume.pictures SELECT name,data FROM main.pictures WHERE book=?",
+                    [id],
+                )?;
+                if self
+                    .db
+                    .prepare("SELECT 1 FROM main.sqlite_schema WHERE name='passages'")?
+                    .exists([])?
+                {
+                    self.db.execute_batch(KEPT_VOLUME)?;
+                    self.db.execute(
+                    &format!("INSERT INTO volume.passages({NOTED}) SELECT {NOTED} FROM main.passages WHERE book=?"),
+                    [id],
+                )?;
+                }
+                Ok(())
+            })();
+            self.db.execute_batch("DETACH volume")?;
+            built?;
+            fs::rename(fresh, &meta)?;
+            let _ = fs::remove_file(b.dir.join("metadata.db-journal"));
+        }
+        self.version += u64::from(!matches!(change, Change::Position(..)));
         match change {
             Change::Open => {
                 let top = self.books.iter().map(|b| b.opened).fold(0., f64::max);
@@ -605,6 +836,7 @@ impl Library {
                 self.books.sort_by(|a, b| b.opened.total_cmp(&a.opened));
             }
             Change::Position(_, _, p) => b.progress = Some(p),
+            Change::Passages(list) => b.passages = list,
             Change::Rename(title) => {
                 b.title = title.into();
                 let names = Names::new(
@@ -722,6 +954,7 @@ impl Library {
             return Err(err);
         }
         let b = self.books.remove(i);
+        self.version += 1;
         let read = self.books.iter().filter(|b| b.progress.is_some());
         let last = read
             .max_by(|a, b| a.opened.total_cmp(&b.opened))
