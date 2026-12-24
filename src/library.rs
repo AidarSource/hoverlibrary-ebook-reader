@@ -25,6 +25,9 @@ CREATE TABLE volume.pictures(name TEXT PRIMARY KEY,data BLOB NOT NULL);";
 const KEPT: &str = "CREATE TABLE IF NOT EXISTS main.passages(book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,start INTEGER NOT NULL,stop INTEGER NOT NULL,words TEXT NOT NULL,thoughts TEXT NOT NULL,kept INTEGER NOT NULL,seen INTEGER NOT NULL,resting INTEGER NOT NULL,PRIMARY KEY(book,start)) WITHOUT ROWID;";
 const KEPT_VOLUME: &str = "CREATE TABLE IF NOT EXISTS volume.passages(start INTEGER PRIMARY KEY,stop INTEGER NOT NULL,words TEXT NOT NULL,thoughts TEXT NOT NULL,kept INTEGER NOT NULL,seen INTEGER NOT NULL,resting INTEGER NOT NULL) WITHOUT ROWID;";
 const NOTED: &str = "start,stop,words,thoughts,kept,seen,resting";
+const LAID: &str = "CREATE TABLE IF NOT EXISTS main.ribbons(book INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,place INTEGER,laid REAL NOT NULL);";
+const LAID_VOLUME: &str =
+    "CREATE TABLE IF NOT EXISTS volume.ribbons(place INTEGER,laid REAL NOT NULL);";
 pub const TODAY: &str = "SELECT unixepoch('now','localtime','start of day')/86400";
 const FIELDS: &str = "digest,title,author,cover,content,anchor,shift,progress,opened";
 const ORDER: &str = "SELECT id,title,author,progress,digest,opened FROM books ORDER BY id=(SELECT id FROM books WHERE progress IS NOT NULL ORDER BY opened DESC LIMIT 1) DESC,opened DESC";
@@ -48,6 +51,7 @@ pub struct Book {
     pub dir: PathBuf,
     pub file: Option<PathBuf>,
     pub passages: Vec<Passage>,
+    pub ribbon: Option<usize>,
     opened: f64,
 }
 pub struct Library {
@@ -62,6 +66,8 @@ pub enum Change<'a> {
     Position(usize, f32, f64),
     Rename(&'a str),
     Passages(Vec<Passage>),
+    Ribbon(Option<usize>),
+    Relaid(Option<usize>, f64),
 }
 struct Names {
     dir: PathBuf,
@@ -223,7 +229,10 @@ impl Library {
                 },
             ))
         };
-        let mut volumes = HashMap::<String, (PathBuf, SystemTime, Vec<(bool, Passage)>)>::new();
+        type Laid = Option<(Option<usize>, f64)>;
+        let laid = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+        let mut volumes =
+            HashMap::<String, (PathBuf, SystemTime, Vec<(bool, Passage)>, Laid)>::new();
         let mut spare = HashMap::new();
         let mut unread = vec![];
         for entry in fs::read_dir(folder)? {
@@ -266,9 +275,10 @@ impl Library {
                             .flatten()
                             .collect();
                     }
-                    Ok((key, kept))
+                    let ribbon = "SELECT place,laid FROM ribbons ORDER BY laid DESC";
+                    Ok((key, kept, data.query_row(ribbon, [], laid).ok()))
                 });
-            let Ok((key, kept)) = found else {
+            let Ok((key, kept, ribbon)) = found else {
                 let message = format!(
                     "Couldn’t read the book folder {name}. Close other programs using it or move it out of the library."
                 );
@@ -282,8 +292,11 @@ impl Library {
                     && key.starts_with(suffix),
                 "Invalid book folder {name}"
             );
-            if volumes.get(&key).is_none_or(|(_, last, _)| changed > *last) {
-                volumes.insert(key, (dir, changed, kept));
+            if volumes
+                .get(&key)
+                .is_none_or(|(_, last, ..)| changed > *last)
+            {
+                volumes.insert(key, (dir, changed, kept, ribbon));
             }
         }
         let mut recovered = None;
@@ -359,6 +372,17 @@ impl Library {
         db.prepare(&format!("SELECT id,{FIELDS} FROM books LIMIT 0"))?;
         db.prepare("SELECT book,name,data FROM pictures LIMIT 0")?;
         db.prepare("SELECT key,value FROM state LIMIT 0")?;
+        if db
+            .query_row("SELECT total(laid) FROM ribbons", [], |r| {
+                r.get::<_, f64>(0)
+            })
+            .is_err_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt))
+        {
+            let _ = db.execute_batch(
+                "PRAGMA writable_schema=ON; DELETE FROM sqlite_schema WHERE tbl_name='ribbons';",
+            );
+            let _ = db.execute_batch("PRAGMA writable_schema=RESET; VACUUM;");
+        }
         for (digest, (dir, ..)) in &volumes {
             if db
                 .prepare("SELECT 1 FROM books WHERE digest=?")?
@@ -398,6 +422,7 @@ impl Library {
                     dir: PathBuf::new(),
                     file: None,
                     passages: vec![],
+                    ribbon: None,
                     opened: r.get(5)?,
                 })
             })?
@@ -406,7 +431,26 @@ impl Library {
             .prepare("SELECT 1 FROM sqlite_schema WHERE name='passages'")?
             .exists([])?;
         let mut healed = vec![];
+        let mut relaid = vec![];
+        let mut fetched = vec![];
         for book in &mut rows {
+            let own: Laid = db
+                .prepare_cached("SELECT place,laid FROM ribbons WHERE book=?")
+                .and_then(|mut query| query.query_row([book.id], laid))
+                .ok();
+            let stored = volumes.get(&book.digest).map(|volume| volume.3);
+            let newest = [own, stored.flatten()]
+                .into_iter()
+                .flatten()
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((place, laid)) = newest {
+                book.ribbon = place;
+                if own != newest {
+                    fetched.push((book.id, place, laid));
+                } else if stored.is_some_and(|stored| stored != newest) {
+                    relaid.push((book.id, place, laid));
+                }
+            }
             let mut list: Vec<(bool, Passage)> = vec![];
             if noted {
                 list = db
@@ -417,7 +461,7 @@ impl Library {
                     .flatten()
                     .collect();
             }
-            if let Some((_, _, stored)) = volumes.get(&book.digest)
+            if let Some((_, _, stored, _)) = volumes.get(&book.digest)
                 && (*stored != list || list.windows(2).any(|p| p[1].1.stop <= p[0].1.stop))
             {
                 list.extend_from_slice(stored);
@@ -459,6 +503,19 @@ impl Library {
                 healed.push((book.id, joined));
             }
             book.passages = list.into_iter().map(|q| q.1).collect();
+        }
+        if !fetched.is_empty() {
+            let _ = (|| -> rusqlite::Result<()> {
+                let tx = db.unchecked_transaction()?;
+                tx.execute_batch(LAID)?;
+                for ribbon in fetched {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO main.ribbons(book,place,laid) VALUES(?,?,?)",
+                        ribbon,
+                    )?;
+                }
+                tx.commit()
+            })();
         }
         for (message, suffix) in unread {
             ensure!(
@@ -523,6 +580,17 @@ impl Library {
                         [book.id],
                     )?;
                 }
+                if db
+                    .prepare("SELECT 1 FROM main.ribbons WHERE book=?")
+                    .and_then(|mut query| query.exists([book.id]))
+                    .unwrap_or(false)
+                {
+                    db.execute_batch(LAID_VOLUME)?;
+                    db.execute(
+                        "INSERT INTO volume.ribbons SELECT place,laid FROM main.ribbons WHERE book=?",
+                        [book.id],
+                    )?;
+                }
                 db.execute_batch("DETACH volume")?;
                 if fs::rename(meta, dir.join("metadata.db")).is_ok() {
                     let _ = fs::remove_file(dir.join("metadata.db-journal"));
@@ -571,6 +639,9 @@ impl Library {
             if let Some(book) = lib.books.iter_mut().find(|b| b.id == id) {
                 book.passages = list;
             }
+        }
+        for (id, place, laid) in relaid {
+            let _ = lib.update(id, Change::Relaid(place, laid));
         }
         Ok(lib)
     }
@@ -699,6 +770,7 @@ impl Library {
                 file: Some(names.dir.join(names.file)),
                 dir: names.dir,
                 passages: vec![],
+                ribbon: None,
                 opened: self.books.iter().map(|b| b.opened).fold(0., f64::max) + 1.,
             },
         );
@@ -769,6 +841,26 @@ impl Library {
                         [id],
                     )?;
                     }
+                    Change::Ribbon(place) | Change::Relaid(place, _) => {
+                        tx.execute_batch(LAID)?;
+                        tx.execute_batch(LAID_VOLUME)?;
+                        let last = "SELECT max(laid) FROM (SELECT laid FROM main.ribbons WHERE book=? UNION ALL SELECT laid FROM volume.ribbons)";
+                        let last = tx.query_row(last, [id], |r| r.get(0)).unwrap_or(0.);
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
+                        let laid = match change {
+                            Change::Relaid(_, laid) => laid,
+                            _ => now.max(last + 0.001),
+                        };
+                        tx.execute(
+                            "INSERT OR REPLACE INTO main.ribbons(book,place,laid) VALUES(?,?,?)",
+                            params![id, place, laid],
+                        )?;
+                        tx.execute("DELETE FROM volume.ribbons", [])?;
+                        tx.execute(
+                            "INSERT INTO volume.ribbons SELECT place,laid FROM main.ribbons WHERE book=?",
+                            [id],
+                        )?;
+                    }
                 }
                 ensure!(tx.execute("UPDATE volume.books SET (title,anchor,shift,progress,opened)=(SELECT title,anchor,shift,progress,opened FROM main.books WHERE id=? AND digest=?) WHERE digest=?",params![id,b.digest,b.digest])?==1,"Metadata does not match this book.");
                 tx.commit()?;
@@ -820,6 +912,18 @@ impl Library {
                     [id],
                 )?;
                 }
+                if self
+                    .db
+                    .prepare("SELECT 1 FROM main.ribbons WHERE book=?")
+                    .and_then(|mut query| query.exists([id]))
+                    .unwrap_or(false)
+                {
+                    self.db.execute_batch(LAID_VOLUME)?;
+                    self.db.execute(
+                        "INSERT INTO volume.ribbons SELECT place,laid FROM main.ribbons WHERE book=?",
+                        [id],
+                    )?;
+                }
                 Ok(())
             })();
             self.db.execute_batch("DETACH volume")?;
@@ -827,7 +931,10 @@ impl Library {
             fs::rename(fresh, &meta)?;
             let _ = fs::remove_file(b.dir.join("metadata.db-journal"));
         }
-        self.version += u64::from(!matches!(change, Change::Position(..)));
+        self.version += u64::from(!matches!(
+            change,
+            Change::Position(..) | Change::Ribbon(_) | Change::Relaid(..)
+        ));
         match change {
             Change::Open => {
                 let top = self.books.iter().map(|b| b.opened).fold(0., f64::max);
@@ -837,6 +944,7 @@ impl Library {
             }
             Change::Position(_, _, p) => b.progress = Some(p),
             Change::Passages(list) => b.passages = list,
+            Change::Ribbon(place) | Change::Relaid(place, _) => b.ribbon = place,
             Change::Rename(title) => {
                 b.title = title.into();
                 let names = Names::new(

@@ -1982,6 +1982,9 @@ fn trial_starts_imports_scrolls_and_restarts() {
                 })
                 .collect();
             lib.update(1, Change::Passages(list)).unwrap();
+            if phase == "motion" {
+                lib.update(1, Change::Ribbon(Some(20 + 63 * 12))).unwrap();
+            }
         }
         let _ = fs::remove_file(home.join("opened"));
         let mut app = Command::new(&exe).arg(home).spawn().unwrap();
@@ -2058,6 +2061,7 @@ fn trial_starts_imports_scrolls_and_restarts() {
                     ("visit", Some([500., 215., 504., 215.]), &[]),
                     ("bar", Some([300., 274., 640., 326.]), &[]),
                     ("kept", None, b"H"),
+                    ("stopped", Some([500., 483., 500., 483.]), b"S"),
                     ("card", Some([300., 380., 700., 380.]), b"NHI"),
                     ("back", None, &[27, 27, 27]),
                 ] {
@@ -2082,10 +2086,15 @@ fn trial_starts_imports_scrolls_and_restarts() {
                                 std::thread::sleep(Duration::from_millis(60));
                             }
                         }
+                        let (press, release, mouse) = if name == "stopped" {
+                            (WM_RBUTTONDOWN, WM_RBUTTONUP, 2)
+                        } else {
+                            (WM_LBUTTONDOWN, WM_LBUTTONUP, 1)
+                        };
                         for steps in [
-                            &[(WM_MOUSEMOVE, 0, x0, y0), (WM_LBUTTONDOWN, 1, x0, y0)][..],
-                            &[(WM_MOUSEMOVE, 1, (x0 + x1) / 2., y0)],
-                            &[(WM_MOUSEMOVE, 1, x1, y1), (WM_LBUTTONUP, 0, x1, y1)],
+                            &[(WM_MOUSEMOVE, 0, x0, y0), (press, mouse, x0, y0)][..],
+                            &[(WM_MOUSEMOVE, mouse, (x0 + x1) / 2., y0)],
+                            &[(WM_MOUSEMOVE, mouse, x1, y1), (release, 0, x1, y1)],
                         ] {
                             for (message, held, x, y) in steps {
                                 unsafe { PostMessageW(window, *message, *held, at(*x, *y)) };
@@ -2118,7 +2127,7 @@ fn trial_starts_imports_scrolls_and_restarts() {
                     let expected = match name {
                         "library" => (1, 1),
                         "reflect" | "notebook" | "visit" | "bar" => (1, 2),
-                        "kept" => (2, 2),
+                        "kept" | "stopped" => (2, 2),
                         _ => (3, 3),
                     };
                     assert_eq!((count, thoughts), expected, "{name}");
@@ -2136,6 +2145,16 @@ fn trial_starts_imports_scrolls_and_restarts() {
                     "garden was full of flowers and trees in the morning.\nThe quiet garden was full of flowers and trees"
                 );
                 println!("Passages after the keys: {:?}", data());
+                let spots: Vec<i64> = Connection::open(library.join("library.db"))
+                    .unwrap()
+                    .prepare("SELECT place FROM ribbons")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                assert!(spots.len() == 1 && spots[0] > 200, "{spots:?}");
+                println!("Stopped line after a right click: {spots:?}");
             }
             #[cfg(windows)]
             if phase == "edit" {
@@ -6145,6 +6164,216 @@ fn notebook_button_fits_every_window() {
         }
         assert_eq!(tops[0], tops[1], "{width}");
     }
+}
+
+#[test]
+fn coffee_button_opens_one_page_and_never_a_book() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Strong",
+        "Medium",
+        "Icons",
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/Inter-600.ttf")).as_slice();
+    fonts
+        .font_data
+        .insert("SemiBold".into(), FontData::from_static(bytes).into());
+    fonts
+        .families
+        .insert(FontFamily::Name("SemiBold".into()), vec!["SemiBold".into()]);
+    let mut native = eframe::Frame::_new_kittest();
+    let cup = Id::new("coffee");
+    let mut folds = vec![];
+    for count in [0, 1, 4, 16] {
+        let root = tempdir().unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        for n in 0..count {
+            let path = home.path().join("test.fb2");
+            fs::write(&path, STORY.replace("Quiet Garden", &format!("Book {n}"))).unwrap();
+            let id = lib.import(&path).unwrap();
+            if n + 1 == count {
+                lib.update(id, Change::Open).unwrap();
+                lib.update(id, Change::Position(10, 0., 0.4)).unwrap();
+            }
+        }
+        let ids: Vec<i64> = lib.books.iter().map(|b| b.id).collect();
+        let mut app = App::new(
+            home.path().into(),
+            Some(lib),
+            Appearance::default(),
+            Dialog::None,
+            String::new(),
+        );
+        app.launch = Entrance::DURATION;
+        let ctx = Context::default();
+        ctx.set_fonts(fonts.clone());
+        let mut time = 0.;
+        for size in [vec2(1180., 800.), vec2(560., 440.), vec2(2048., 1100.)] {
+            let mut frame = |app: &mut App, wait: f64, events: Vec<Event>| {
+                time += wait;
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| app.update(ctx, &mut native));
+                app.garden.as_mut().unwrap().elapsed = 4.;
+                let label = out.shapes.iter().any(
+                    |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Buy me a coffee"),
+                );
+                let pages: Vec<_> = out
+                    .platform_output
+                    .commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        OutputCommand::OpenUrl(page) => Some(page.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let area = ctx.read_response(cup).unwrap().rect;
+                let books: Vec<Rect> = ids
+                    .iter()
+                    .filter_map(|id| ctx.read_response(Id::new(("book", *id, app.epoch))))
+                    .map(|r| r.rect)
+                    .collect();
+                let rest = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+                (label, pages, area, books, rest)
+            };
+            let button = |pos, button, pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let away = pos2(size.x / 2., 20.);
+            for place in [0., f32::MAX] {
+                app.shelf = (place, place, place, place, false);
+                frame(&mut app, 1., vec![Event::PointerMoved(away)]);
+                for _ in 0..3 {
+                    frame(&mut app, 1., vec![]);
+                }
+                let (label, pages, area, books, rest) = frame(&mut app, 1., vec![]);
+                let what = format!("{count} {size:?} {place} {area:?}");
+                assert_eq!(area.max, size.to_pos2() - vec2(40., 24.), "{what}");
+                assert!(area.top() > 138. && pages.is_empty(), "{what}");
+                assert_eq!(label, area.width() > 100., "{what}");
+                assert!(label || area.size() == vec2(40., 40.), "{what}");
+                assert!(rest > Duration::from_secs(1), "{what}");
+                if label || place > 0. {
+                    assert!(!books.iter().any(|b| b.intersects(area)), "{what}");
+                }
+                folds.push((count, size.x, label));
+            }
+            app.shelf = (0., 0., 0., 0., false);
+            frame(&mut app, 1., vec![]);
+            let (folded, _, area, books, _) = frame(&mut app, 1., vec![]);
+            let folded = !folded;
+            let center = area.right_center() - vec2(20., 0.);
+            frame(&mut app, 1., vec![Event::PointerMoved(center)]);
+            for _ in 0..8 {
+                frame(&mut app, 0.1, vec![]);
+            }
+            let (label, _, wide, _, rest) = frame(&mut app, 0.1, vec![]);
+            assert!(label && wide.width() > 150. && rest < Duration::from_millis(100));
+            let under = books.iter().find(|b| b.intersects(wide)).copied();
+            assert_eq!(under.is_some(), folded, "{count} {size:?}");
+            let at = under.map_or(center, |b| b.intersect(wide).center());
+            for _ in 0..2 {
+                frame(&mut app, 0.5, vec![Event::PointerMoved(at)]);
+            }
+            assert!(app.lifts.is_empty(), "{count} {size:?}");
+            let press = |pressed| button(at, PointerButton::Primary, pressed);
+            let mut opened = vec![];
+            for turn in 0..2 {
+                for pressed in [true, false] {
+                    opened.extend(frame(&mut app, 0.03, vec![press(pressed)]).1);
+                }
+                assert_eq!(opened.len(), 1, "{count} {size:?} {turn}");
+                assert!(app.treated.take().is_some() || turn == 1);
+                assert!(app.reader.is_none(), "{count} {size:?} {turn}");
+            }
+            assert!(opened[0].new_tab);
+            let address = opened[0].url.strip_prefix("https://").unwrap();
+            assert_eq!(address, "ko-fi.com/switch336024");
+            app.treated = Some(Instant::now() + Duration::from_secs(600));
+            for pressed in [true, false] {
+                assert!(frame(&mut app, 0.7, vec![press(pressed)]).1.is_empty());
+            }
+            app.treated = None;
+            for pressed in [true, false] {
+                let click = button(at, PointerButton::Secondary, pressed);
+                assert!(frame(&mut app, 0.7, vec![click]).1.is_empty());
+            }
+            assert!(!Popup::is_any_open(&ctx), "{count} {size:?}");
+            let beside = under.map_or(at - vec2(0., 60.), |b| {
+                pos2(b.left() + 20., (b.top() + 20.).max(wide.top() - 60.))
+            });
+            assert!(!wide.contains(beside), "{count} {size:?}");
+            let edge = wide.left_center() + vec2(12., 0.);
+            for [from, to] in [[at, beside], [beside, center], [edge, center]] {
+                if from == edge {
+                    if !folded {
+                        continue;
+                    }
+                    frame(&mut app, 1., vec![Event::PointerMoved(away)]);
+                    frame(&mut app, 1., vec![]);
+                }
+                for event in [
+                    Event::PointerMoved(from),
+                    button(from, PointerButton::Primary, true),
+                    Event::PointerMoved(to),
+                    button(to, PointerButton::Primary, false),
+                ] {
+                    let what = format!("{count} {size:?} {from:?} {to:?} {event:?}");
+                    assert!(frame(&mut app, 0.7, vec![event]).1.is_empty());
+                    assert!(app.reader.is_none(), "{what}");
+                }
+            }
+            app.error = "Something else".into();
+            frame(&mut app, 1., vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                assert!(frame(&mut app, 0.7, vec![press(pressed)]).1.is_empty());
+            }
+            app.error.clear();
+            assert!(app.reader.is_none(), "{count} {size:?}");
+            for _ in 0..12 {
+                frame(&mut app, 0.1, vec![Event::PointerMoved(away)]);
+            }
+            let wait = Instant::now();
+            while frame(&mut app, 0.1, vec![]).4 < Duration::from_secs(1) {
+                assert!(wait.elapsed() < Duration::from_secs(30), "{count} {size:?}");
+            }
+        }
+    }
+    let shown = |count, width| {
+        let mut found = folds.iter().filter(|f| f.0 == count && f.1 == width);
+        found.next().unwrap().2 && found.next().unwrap().2
+    };
+    assert!(
+        [1180., 560., 2048.]
+            .into_iter()
+            .all(|w| shown(0, w) && shown(1, w))
+    );
+    assert!(shown(4, 1180.) && shown(4, 2048.) && !shown(4, 560.));
+    assert!(!shown(16, 1180.) && !shown(16, 560.));
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let button = "[![Buy me a coffee](docs/coffee.svg)](https://ko-fi.com/switch336024)";
+    assert!(readme.find(button).unwrap() < readme.find("## Screenshots").unwrap());
+    let picture = fs::read_to_string(root.join("docs/coffee.svg")).unwrap();
+    assert!(picture.starts_with("<svg") && picture.contains("<title>Buy me a coffee</title>"));
 }
 
 #[test]
@@ -10426,7 +10655,7 @@ fn selection_bar_stays_clear_of_text_and_never_competes_with_the_dictionary() {
         }
     };
     let page = frame(&mut reader, &mut lib, true, vec![]);
-    let word = find(&page, "garden");
+    let word = find(&page, "light");
     let last = (0..60)
         .rev()
         .find_map(|n| {
@@ -10447,7 +10676,7 @@ fn selection_bar_stays_clear_of_text_and_never_competes_with_the_dictionary() {
         true,
         vec![Event::PointerMoved(word.center())],
     );
-    assert_eq!(reader.dictionary.word, "garden");
+    assert_eq!(reader.dictionary.word, "light");
     double(&mut reader, &mut lib, word.center());
     let bar = reader.bar.unwrap();
     assert_eq!(bar.height(), 40.);
@@ -10493,7 +10722,7 @@ fn selection_bar_stays_clear_of_text_and_never_competes_with_the_dictionary() {
     assert!(reader.bar.is_some());
     let copied = frame(&mut reader, &mut lib, true, vec![Event::Copy]);
     assert!(
-        matches!(&copied.platform_output.commands[..], [OutputCommand::CopyText(s)] if s == "garden")
+        matches!(&copied.platform_output.commands[..], [OutputCommand::CopyText(s)] if s == "light")
     );
     frame(&mut reader, &mut lib, true, vec![]);
     assert!(reader.bar.is_none());
@@ -10533,7 +10762,7 @@ fn selection_bar_stays_clear_of_text_and_never_competes_with_the_dictionary() {
         true,
         vec![Event::PointerMoved(word.center())],
     );
-    assert_eq!(reader.dictionary.word, "garden");
+    assert_eq!(reader.dictionary.word, "light");
     double(&mut reader, &mut lib, word.center());
     covered.set(true);
     let toolbar = pos2(450., 20.);
@@ -11139,16 +11368,16 @@ fn clicking_a_highlight_opens_its_note_but_selecting_does_not() {
     assert!(reader.think.is_none() && reader.bar.is_some());
     time.set(time.get() + 1.);
     for pressed in [true, false] {
-        frame(&mut reader, &mut lib, vec![button(under, pressed)]);
+        frame(&mut reader, &mut lib, vec![button(other, pressed)]);
         assert!(reader.think.is_none() && reader.bar.is_none());
     }
     time.set(time.get() + 1.);
     for pressed in [true, false] {
-        frame(&mut reader, &mut lib, vec![button(under, pressed)]);
+        frame(&mut reader, &mut lib, vec![button(other, pressed)]);
     }
-    assert_eq!(reader.think.take(), Some(first[0]));
+    assert_eq!(reader.think.take(), Some(second[0]));
     for pressed in [true, false] {
-        frame(&mut reader, &mut lib, vec![button(under, pressed)]);
+        frame(&mut reader, &mut lib, vec![button(other, pressed)]);
     }
     assert!(reader.think.is_none() && reader.bar.is_some());
     let copied = frame(&mut reader, &mut lib, vec![Event::Copy]);
@@ -12287,7 +12516,7 @@ fn quick_second_clicks_on_the_bar_do_not_reach_the_page() {
                 Shape::Text(t) if t.galley.text().starts_with(&line) => {
                     let row = &t.galley.rows[0];
                     let left = t.pos + row.pos.to_vec2() + vec2(0., row.size.y / 2.);
-                    Some(left + vec2(row.x_offset(9), 0.))
+                    Some(left + vec2(row.x_offset(33), 0.))
                 }
                 _ => None,
             })
@@ -15345,7 +15574,7 @@ fn dragging_after_a_double_click_adds_whole_words() {
     frame(&mut reader, &mut lib, 0.01, vec![button(near, false)]);
     let part = copy(&mut reader, &mut lib).unwrap();
     assert!(part.starts_with("ests") && "ests here.".starts_with(&part));
-    let edge = find("Row 9 opens", 7);
+    let edge = find("Row 8 opens", 7);
     frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(edge)]);
     for pressed in [true, false, true] {
         frame(&mut reader, &mut lib, 0.05, vec![button(edge, pressed)]);
@@ -15367,7 +15596,7 @@ fn dragging_after_a_double_click_adds_whole_words() {
     }
     frame(&mut reader, &mut lib, 0.01, vec![button(edge, false)]);
     let part = copy(&mut reader, &mut lib).unwrap();
-    assert!(part.starts_with("opens. Row 9 rests here. Row 9 ends.\nRow 10 opens"));
+    assert!(part.starts_with("opens. Row 8 rests here. Row 8 ends.\nRow 9 opens"));
     let last = part
         .trim_end_matches('.')
         .rsplit([' ', '\n'])
@@ -15790,4 +16019,2571 @@ fn a_double_click_on_the_card_leaves_the_page_alone() {
         assert!(began.elapsed() < Duration::from_secs(30));
     }
     assert!(app.reader.as_ref().unwrap().bar.is_none());
+}
+
+#[test]
+fn stopped_line_stays_with_its_book() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    for title in ["Other", "Quiet Garden"] {
+        fs::write(&path, STORY.replace("Quiet Garden", title)).unwrap();
+        lib.import(&path).unwrap();
+    }
+    let id = lib.books[0].id;
+    let files = [
+        root.path().join("library.db"),
+        lib.books[0].dir.join("metadata.db"),
+        lib.books[1].dir.join("metadata.db"),
+    ];
+    let rows = |file: &PathBuf| -> Option<Vec<Option<usize>>> {
+        let db = Connection::open(file).unwrap();
+        let mut query = db.prepare("SELECT place FROM ribbons").ok()?;
+        let rows = query.query_map([], |r| r.get(0)).unwrap();
+        Some(rows.map(Result::unwrap).collect())
+    };
+    let place = |file: &PathBuf| {
+        let books = "SELECT group_concat(title||anchor||' '||shift||' '||coalesce(progress,'')||' '||opened) FROM books";
+        Connection::open(file)
+            .unwrap()
+            .query_row(books, [], |r| r.get::<_, String>(0))
+            .unwrap()
+    };
+    lib.update(id, Change::Open).unwrap();
+    lib.update(id, Change::Position(12, -4.5, 0.35)).unwrap();
+    lib.update(id, Change::Passages(vec![])).unwrap();
+    assert_eq!(files.each_ref().map(rows), [None, None, None]);
+    let before = files.each_ref().map(place);
+    let version = lib.version;
+    for spot in [Some(20), Some(14), None, Some(3), Some(17)] {
+        lib.update(id, Change::Ribbon(spot)).unwrap();
+        assert_eq!([lib.books[0].ribbon, lib.books[1].ribbon], [spot, None]);
+        let saved = Some(vec![spot]);
+        assert_eq!(files.each_ref().map(rows), [saved.clone(), saved, None]);
+    }
+    assert_eq!(files.each_ref().map(place), before);
+    assert_eq!(lib.version, version);
+    lib.update(id, Change::Position(15, 0., 0.5)).unwrap();
+    lib.update(id, Change::Rename("Quiet Yard")).unwrap();
+    assert_eq!(lib.import(&path).unwrap(), id);
+    assert_eq!(lib.books[0].ribbon, Some(17));
+    drop(lib);
+    let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert_eq!([lib.books[0].ribbon, lib.books[1].ribbon], [Some(17), None]);
+    let mut copy = Library::open(home.path(), other.path(), Some(&lib), false).unwrap();
+    assert_eq!(
+        [copy.books[0].ribbon, copy.books[1].ribbon],
+        [Some(17), None]
+    );
+    copy.update(copy.books[0].id, Change::Ribbon(Some(9)))
+        .unwrap();
+    let kept = [
+        other.path().join("library.db"),
+        copy.books[0].dir.join("metadata.db"),
+    ];
+    drop(copy);
+    for file in &kept {
+        for drop_table in [false, true] {
+            if drop_table {
+                let db = Connection::open(file).unwrap();
+                db.execute_batch("DROP TABLE ribbons").unwrap();
+            } else {
+                fs::remove_file(file).unwrap();
+            }
+            let copy = Library::open(home.path(), other.path(), None, true).unwrap();
+            assert_eq!(copy.books[0].ribbon, Some(9), "{drop_table} {file:?}");
+            drop(copy);
+            let saved = Some(vec![Some(9)]);
+            assert_eq!(kept.each_ref().map(rows), [saved.clone(), saved]);
+        }
+    }
+    let mut copy = Library::open(home.path(), other.path(), None, true).unwrap();
+    copy.remove(copy.books[0].id).unwrap();
+    assert_eq!(rows(&kept[0]), Some(vec![]));
+    assert_eq!(rows(&files[0]), Some(vec![Some(17)]));
+}
+
+#[test]
+fn newest_stopped_line_wins_when_the_files_differ() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let files = [
+        root.path().join("library.db"),
+        lib.books[0].dir.join("metadata.db"),
+    ];
+    type Saved = (Option<usize>, f64);
+    let rows = |file: &PathBuf| -> Vec<Saved> {
+        let db = Connection::open(file).unwrap();
+        let mut query = db.prepare("SELECT place,laid FROM ribbons").unwrap();
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    };
+    let mut stages: Vec<(Saved, [Vec<u8>; 2])> = vec![];
+    for (n, spot) in [Some(5), Some(14), None, Some(8)].into_iter().enumerate() {
+        lib.update(id, Change::Ribbon(spot)).unwrap();
+        drop(lib);
+        if n == 0 {
+            for file in &files {
+                Connection::open(file)
+                    .unwrap()
+                    .execute("UPDATE ribbons SET laid=laid+86400", [])
+                    .unwrap();
+            }
+        }
+        let saved = rows(&files[0]);
+        assert!(saved == rows(&files[1]) && saved.len() == 1 && saved[0].0 == spot);
+        assert!(stages.last().is_none_or(|last| last.0.1 < saved[0].1));
+        let bytes = files.each_ref().map(|file| fs::read(file).unwrap());
+        stages.push((saved[0], bytes));
+        lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    }
+    drop(lib);
+    for newer in 1..stages.len() {
+        for older in 0..newer {
+            for n in [0, 1] {
+                let (saved, latest) = &stages[newer];
+                for (file, bytes) in files.iter().zip(latest) {
+                    fs::write(file, bytes).unwrap();
+                }
+                fs::write(&files[n], &stages[older].1[n]).unwrap();
+                for lost in [None, Some(0), Some(1)] {
+                    if let Some(k) = lost {
+                        fs::remove_file(&files[k]).unwrap();
+                    }
+                    let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+                    let case = format!("{older} {newer} {n} {lost:?}");
+                    assert_eq!(lib.books[0].ribbon, saved.0, "{case}");
+                    drop(lib);
+                    for file in &files {
+                        assert_eq!(rows(file), [*saved], "{case} {file:?}");
+                    }
+                }
+            }
+        }
+    }
+    let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    lib.update(id, Change::Position(3, 0., 0.1)).unwrap();
+    let older = fs::read(&files[0]).unwrap();
+    lib.update(id, Change::Position(20, 0., 0.9)).unwrap();
+    lib.update(id, Change::Ribbon(Some(21))).unwrap();
+    drop(lib);
+    fs::write(&files[0], older).unwrap();
+    let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    assert_eq!(lib.books[0].ribbon, Some(21));
+    let place = |file: &PathBuf| {
+        let db = Connection::open(file).unwrap();
+        let place = db.query_row("SELECT anchor FROM books", [], |r| r.get::<_, i64>(0));
+        place.unwrap()
+    };
+    assert_eq!(files.each_ref().map(place), [3, 20]);
+    assert_eq!(rows(&files[0]), rows(&files[1]));
+}
+
+#[test]
+fn a_damaged_mark_never_costs_the_library() {
+    for (saved, fill) in [(true, 0), (false, 0), (true, 0xa5), (false, 0xa5)] {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        for n in 0..3 {
+            fs::write(&path, STORY.replace("Quiet Garden", &format!("Book {n}"))).unwrap();
+            let id = lib.import(&path).unwrap();
+            lib.update(id, Change::Ribbon(Some(12 + n))).unwrap();
+        }
+        lib.db
+            .execute("REPLACE INTO state VALUES('hover_lookup','0')", [])
+            .unwrap();
+        let root_page = "SELECT rootpage FROM sqlite_schema WHERE name='ribbons'";
+        let page: usize = lib.db.query_row(root_page, [], |r| r.get(0)).unwrap();
+        let mut expected: Vec<_> = lib.books.iter().map(|b| (b.id, b.ribbon)).collect();
+        fs::remove_file(lib.books[0].dir.join("metadata.db")).unwrap();
+        expected[0].1 = None;
+        drop(lib);
+        let index = root.path().join("library.db");
+        let mut bytes = fs::read(&index).unwrap();
+        bytes[(page - 1) * 4096..page * 4096].fill(fill);
+        fs::write(&index, bytes).unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, saved).unwrap();
+        assert!(lib.recovered.is_none(), "{saved} {fill}");
+        let found: Vec<_> = lib.books.iter().map(|b| (b.id, b.ribbon)).collect();
+        assert_eq!(found, expected, "{saved} {fill}");
+        let hover = "SELECT value FROM state WHERE key='hover_lookup'";
+        let hover: String = lib.db.query_row(hover, [], |r| r.get(0)).unwrap();
+        assert_eq!(hover, "0");
+        lib.update(found[0].0, Change::Ribbon(Some(9))).unwrap();
+        lib.remove(found[1].0).unwrap();
+        drop(lib);
+        let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+        let marks: Vec<_> = lib.books.iter().map(|b| b.ribbon).collect();
+        assert_eq!(marks, [Some(9), expected[2].1]);
+        let check: String = lib
+            .db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+    }
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let index = root.path().join("library.db");
+    let other = Connection::open(&index).unwrap();
+    other
+        .execute_batch("CREATE TABLE ribbons(laid REAL); INSERT INTO ribbons VALUES(1.5);")
+        .unwrap();
+    drop(other);
+    let mut bytes = fs::read(&index).unwrap();
+    bytes[4096..8192].fill(0xa5);
+    fs::write(&index, &bytes).unwrap();
+    fs::write(root.path().join("notes.txt"), "Mine").unwrap();
+    assert!(Library::open(home.path(), root.path(), None, false).is_err());
+    assert_eq!(fs::read(&index).unwrap(), bytes);
+}
+
+#[test]
+fn stopped_line_saves_in_both_files_or_in_neither() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let files = [
+        root.path().join("library.db"),
+        lib.books[0].dir.join("metadata.db"),
+    ];
+    let digest = lib.books[0].digest.clone();
+    let rows = |file: &PathBuf| -> Option<Vec<Option<usize>>> {
+        let db = Connection::open(file).unwrap();
+        let mut query = db.prepare("SELECT place FROM ribbons").ok()?;
+        let rows = query.query_map([], |r| r.get(0)).unwrap();
+        Some(rows.map(Result::unwrap).collect())
+    };
+    let label = |name: &str| {
+        Connection::open(&files[1])
+            .unwrap()
+            .execute("UPDATE books SET digest=?", [name])
+            .unwrap();
+    };
+    let mut last = None;
+    for spot in [Some(6), Some(18), None] {
+        label("other");
+        assert!(lib.update(id, Change::Ribbon(spot)).is_err());
+        assert_eq!(lib.books[0].ribbon, last);
+        let saved = last.map(|_| vec![last]);
+        assert_eq!(files.each_ref().map(rows), [saved.clone(), saved]);
+        label(&digest);
+        lib.update(id, Change::Ribbon(spot)).unwrap();
+        assert_eq!(lib.books[0].ribbon, spot);
+        let saved = Some(vec![spot]);
+        assert_eq!(files.each_ref().map(rows), [saved.clone(), saved]);
+        last = spot;
+    }
+}
+
+#[test]
+fn damaged_files_never_lose_the_stopped_line_or_the_library() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let mut expected = HashMap::new();
+    for n in 0..2 {
+        fs::write(&path, STORY.replace("Quiet Garden", &format!("Book {n}"))).unwrap();
+        let id = lib.import(&path).unwrap();
+        lib.update(id, Change::Ribbon(Some(12 + n))).unwrap();
+        expected.insert(lib.books[0].digest.clone(), Some(12 + n));
+    }
+    let id = lib.books[0].id;
+    let digest = lib.books[0].digest.clone();
+    let meta = lib.books[0].dir.join("metadata.db");
+    drop(lib);
+    let files = [root.path().join("library.db"), meta];
+    let good = files.each_ref().map(|file| fs::read(file).unwrap());
+    let mut rebuilt = [0; 2];
+    let mut refused = 0;
+    for (n, file) in files.iter().enumerate() {
+        for page in 0..good[n].len() / 4096 {
+            for fill in [0, 0xa5] {
+                let mut bad = good[n].clone();
+                bad[page * 4096..(page + 1) * 4096].fill(fill);
+                fs::write(file, &bad).unwrap();
+                let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+                assert_eq!(lib.books.len(), 2);
+                for book in &lib.books {
+                    let spot = expected[&book.digest];
+                    assert_eq!(book.ribbon, spot, "{page} {fill} {file:?}");
+                }
+                if let Some(damaged) = &lib.recovered {
+                    fs::remove_file(damaged).unwrap();
+                }
+                let id = lib.books.iter().find(|b| b.digest == digest).unwrap().id;
+                let rows = |file: &PathBuf| {
+                    let query = "SELECT place FROM ribbons ORDER BY place=?1 DESC LIMIT 1";
+                    let db = Connection::open(file).unwrap();
+                    db.query_row(query, [13], |r| r.get::<_, Option<usize>>(0))
+                };
+                let moved = lib.update(id, Change::Position(3, 0., 0.1)).is_ok();
+                if moved {
+                    for file in &files {
+                        assert_eq!(rows(file).unwrap(), Some(13), "{page} {fill} {file:?}");
+                    }
+                }
+                let marked = lib.update(id, Change::Ribbon(Some(9))).is_ok();
+                assert_eq!(marked, moved, "{page} {fill} {file:?}");
+                let spot = lib.books.iter().find(|b| b.id == id).unwrap().ribbon;
+                assert_eq!(spot, Some(if marked { 9 } else { 13 }));
+                drop(lib);
+                refused += usize::from(!moved);
+                rebuilt[n] += usize::from(fs::read(file).unwrap() != bad);
+                for (file, bytes) in files.iter().zip(&good) {
+                    fs::write(file, bytes).unwrap();
+                }
+            }
+        }
+    }
+    assert!(rebuilt.iter().all(|n| *n > 4), "{rebuilt:?}");
+    assert!(refused < 4, "{refused}");
+    for damage in [
+        "place='x'",
+        "place=-1",
+        "place=1.5",
+        "place=x'ff'",
+        "laid='x'",
+        "laid=x'ff'",
+        "laid=9e999",
+    ] {
+        for hurt in [0..1, 1..2, 0..2] {
+            for file in &files[hurt.clone()] {
+                Connection::open(file)
+                    .unwrap()
+                    .execute(&format!("UPDATE ribbons SET {damage}"), [])
+                    .unwrap();
+            }
+            let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+            assert_eq!(lib.books.len(), 2);
+            let spot = lib.books.iter().find(|b| b.id == id).unwrap().ribbon;
+            let lost = hurt.len() == 2 && damage != "laid=9e999";
+            assert_eq!(spot, (!lost).then_some(13), "{damage} {hurt:?}");
+            lib.update(id, Change::Ribbon(Some(7))).unwrap();
+            drop(lib);
+            let lib = Library::open(home.path(), root.path(), None, true).unwrap();
+            let spot = lib.books.iter().find(|b| b.id == id).unwrap().ribbon;
+            assert_eq!(spot, Some(7), "{damage} {hurt:?}");
+            drop(lib);
+            for (file, bytes) in files.iter().zip(&good) {
+                fs::write(file, bytes).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_double_or_right_click_marks_the_line_where_reading_stopped() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let paragraph = |n: usize| {
+        format!(
+            "Row {n} holds a quiet garden beside the river, and the long road home bends twice before the water, then it wraps onto a second line with pears."
+        )
+    };
+    let body: String = (0..60)
+        .map(|n| format!("<p>{}</p>", paragraph(n)))
+        .collect();
+    let plain = (0..60).fold("Chapter One\n".to_owned(), |text, n| {
+        text + &paragraph(n) + "\n"
+    });
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        time.set(time.get() + 0.02);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let press = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let spot = |out: &FullOutput, n: usize, words: &str| {
+        let text = paragraph(n);
+        let first = plain.find(&text).unwrap();
+        let at = text.find(words).unwrap() + words.len() / 2;
+        let found = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == text => {
+                let mut index = 0;
+                t.galley.rows.iter().find_map(|row| {
+                    let begun = index;
+                    index += row.glyphs.len();
+                    let left = t.pos + row.pos.to_vec2();
+                    (begun..index).contains(&at).then(|| {
+                        let middle = vec2(row.x_offset(at - begun), row.size.y / 2.);
+                        (left + middle, first + begun..first + index)
+                    })
+                })
+            }
+            _ => None,
+        });
+        found.unwrap()
+    };
+    let bands = |out: &FullOutput| {
+        let mut areas = [Rect::NOTHING; 2];
+        for s in &out.shapes {
+            if let Shape::Mesh(mesh) = &s.shape {
+                for v in &mesh.vertices {
+                    areas[0].extend_with(v.pos);
+                    if v.color.a() == 255 {
+                        areas[1].extend_with(v.pos);
+                    }
+                }
+            }
+        }
+        areas
+    };
+    let label = |out: &FullOutput, name: &str| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+    };
+    let place = |lib: &Library| {
+        let books = "SELECT anchor||' '||shift||' '||coalesce(progress,'') FROM books";
+        let place = lib.db.query_row(books, [], |r| r.get::<_, String>(0));
+        place.unwrap()
+    };
+    let page = frame(&mut reader, &mut lib, vec![]);
+    let start = place(&lib);
+    assert!(!bands(&page)[0].is_positive());
+    let mut lines = vec![];
+    for (n, words, right, by_key) in [
+        (2, "garden", false, true),
+        (3, "second", true, false),
+        (1, "water", false, false),
+        (3, "home", true, true),
+        (2, "pears", true, true),
+        (2, "river", true, true),
+    ] {
+        let case = format!("{n} {words}");
+        let (at, line) = spot(&page, n, words);
+        time.set(time.get() + 1.);
+        reader.shut = None;
+        frame(&mut reader, &mut lib, vec![Event::PointerMoved(at)]);
+        let clicks = if right {
+            vec![(PointerButton::Secondary, true)]
+        } else {
+            [true, false, true, false]
+                .map(|pressed| (PointerButton::Primary, pressed))
+                .to_vec()
+        };
+        for (button, pressed) in clicks {
+            frame(&mut reader, &mut lib, vec![press(at, button, pressed)]);
+        }
+        let shown = frame(&mut reader, &mut lib, vec![]);
+        assert!(reader.bar.is_some_and(|bar| !bar.contains(at)), "{case}");
+        assert!(label(&shown, "Remove Mark").is_none(), "{case}");
+        let mark = label(&shown, "I Stopped Here").unwrap();
+        if right {
+            let events = vec![press(at, PointerButton::Secondary, false)];
+            frame(&mut reader, &mut lib, events);
+            assert!(reader.bar.is_some(), "{case}");
+        }
+        if by_key {
+            for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+                let key = Event::Key {
+                    key: Key::S,
+                    physical_key: None,
+                    pressed,
+                    repeat,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(&mut reader, &mut lib, vec![key]);
+            }
+        } else {
+            frame(&mut reader, &mut lib, vec![Event::PointerMoved(mark)]);
+            for pressed in [true, false] {
+                let click = press(mark, PointerButton::Primary, pressed);
+                frame(&mut reader, &mut lib, vec![click]);
+            }
+        }
+        let shown = frame(&mut reader, &mut lib, vec![]);
+        assert!(reader.bar.is_none() && reader.think.is_none(), "{case}");
+        assert!(reader.fault.is_none() && lib.books[0].passages.is_empty());
+        let saved = lib.books[0].ribbon.unwrap();
+        assert!(line.contains(&saved), "{case} {saved} {line:?}");
+        assert!(plain[saved..].starts_with(|c: char| c.is_alphabetic()));
+        let [band, edge] = bands(&shown);
+        for area in [band, edge] {
+            assert!((area.center().y - at.y).abs() < 1.2, "{case} {area:?} {at}");
+            assert!((34.0..38.4).contains(&area.height()), "{case} {area:?}");
+        }
+        assert!((edge.left() - 23.).abs() < 1. && (3.0..4.1).contains(&edge.width()));
+        assert!((band.right() - 877.).abs() < 1. && band.left() == edge.left());
+        assert_eq!(spot(&shown, n, words).0, at, "{case}");
+        let copied = frame(&mut reader, &mut lib, vec![Event::Copy]);
+        assert!(copied.platform_output.commands.is_empty(), "{case}");
+        lines.push(line);
+    }
+    assert_ne!(lines[4], lines[5]);
+    for ends in [[(1, "garden"), (2, "pears")], [(3, "pears"), (1, "quiet")]] {
+        let [(from, _), (to, line)] = ends.map(|(n, words)| spot(&page, n, words));
+        time.set(time.get() + 1.);
+        reader.shut = None;
+        for events in [
+            vec![Event::PointerMoved(from)],
+            vec![press(from, PointerButton::Primary, true)],
+            vec![Event::PointerMoved(to)],
+            vec![press(to, PointerButton::Primary, false)],
+        ] {
+            frame(&mut reader, &mut lib, events);
+        }
+        let keys = [true, false].map(|pressed| Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let shown = frame(&mut reader, &mut lib, keys.to_vec());
+        assert!(line.contains(&lib.books[0].ribbon.unwrap()), "{ends:?}");
+        let shown = [shown, frame(&mut reader, &mut lib, vec![])];
+        assert!((bands(&shown[1])[1].center().y - to.y).abs() < 1.2);
+    }
+    let (at, _) = spot(&page, 1, "river");
+    for (label_shown, ribbon) in [("Remove Mark", None), ("I Stopped Here", Some(()))] {
+        time.set(time.get() + 1.);
+        reader.shut = None;
+        let right = press(at, PointerButton::Secondary, true);
+        frame(&mut reader, &mut lib, vec![Event::PointerMoved(at), right]);
+        let shown = frame(&mut reader, &mut lib, vec![]);
+        let mark = label(&shown, label_shown).unwrap();
+        frame(&mut reader, &mut lib, vec![Event::PointerMoved(mark)]);
+        for pressed in [true, false] {
+            let click = press(mark, PointerButton::Primary, pressed);
+            frame(&mut reader, &mut lib, vec![click]);
+        }
+        let shown = frame(&mut reader, &mut lib, vec![]);
+        assert_eq!(lib.books[0].ribbon.map(|_| ()), ribbon);
+        assert_eq!(bands(&shown)[0].is_positive(), ribbon.is_some());
+    }
+    assert_eq!(place(&lib), start);
+    drop(lib);
+    let mut lib = Library::open(home.path(), root.path(), None, true).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let shown = frame(&mut reader, &mut lib, vec![]);
+    assert!((bands(&shown)[1].center().y - at.y).abs() < 1.2);
+}
+
+#[test]
+fn a_stray_key_never_moves_the_mark_out_of_sight() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let paragraph = |n: usize| format!("Row {n} rests beside the quiet river.");
+    let body: String = (0..90)
+        .map(|n| format!("<p>{}</p>", paragraph(n)))
+        .collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    reader.dictionary.enabled = false;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, events| {
+        time.set(time.get() + 0.02);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let tap = |reader: &mut Reader, lib: &mut Library, key| {
+        for pressed in [true, false] {
+            let key = Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            frame(reader, lib, vec![key]);
+        }
+        let began = Instant::now();
+        loop {
+            let out = frame(reader, lib, vec![]);
+            if out.viewport_output[&ViewportId::ROOT].repaint_delay > Duration::from_secs(1) {
+                break out;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+            assert!(began.elapsed() < Duration::from_secs(30));
+        }
+    };
+    let first = |n: usize| 12 + (0..n).map(|k| paragraph(k).len() + 1).sum::<usize>();
+    let page = tap(&mut reader, &mut lib, Key::Home);
+    let spot = |n: usize| {
+        let found = page.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == paragraph(n) => {
+                let row = &t.galley.rows[0];
+                Some(t.pos + row.pos.to_vec2() + vec2(row.x_offset(9) + 3., row.size.y / 2.))
+            }
+            _ => None,
+        });
+        found.unwrap()
+    };
+    let select = |reader: &mut Reader, lib: &mut Library, pos| {
+        reader.shut = None;
+        time.set(time.get() + 1.);
+        frame(reader, lib, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let click = Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(reader, lib, vec![click]);
+        }
+        assert!(reader.bar.is_some());
+    };
+    select(&mut reader, &mut lib, spot(2));
+    tap(&mut reader, &mut lib, Key::S);
+    let old = lib.books[0].ribbon;
+    assert!((first(2)..first(3)).contains(&old.unwrap()));
+    select(&mut reader, &mut lib, spot(5));
+    for away in [Key::PageDown, Key::End] {
+        tap(&mut reader, &mut lib, away);
+        assert!(reader.bar.is_none());
+        tap(&mut reader, &mut lib, Key::S);
+        assert_eq!(lib.books[0].ribbon, old, "{away:?}");
+    }
+    tap(&mut reader, &mut lib, Key::Home);
+    assert!(reader.bar.is_none());
+    tap(&mut reader, &mut lib, Key::S);
+    assert!((first(5)..first(6)).contains(&lib.books[0].ribbon.unwrap()));
+}
+
+#[test]
+fn every_selected_word_can_be_marked_at_any_page_offset() {
+    let paragraph = |n: usize| {
+        format!(
+            "Row {n} rests beside the quiet river and turns home before the rain begins to fall on it."
+        )
+    };
+    let body: String = (0..40)
+        .map(|n| format!("<p>{}</p>", paragraph(n)))
+        .collect();
+    let check = |ratio: f32| {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        fs::write(
+            &path,
+            STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+        )
+        .unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let id = lib.import(&path).unwrap();
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in [
+            "Regular",
+            "Italic",
+            "Bold",
+            "BoldItalic",
+            "SemiBold",
+            "Medium",
+        ] {
+            fonts.families.insert(
+                FontFamily::Name(name.into()),
+                fonts.families[&FontFamily::Proportional].clone(),
+            );
+        }
+        ctx.set_fonts(fonts);
+        let mut time = 0.;
+        let mut missed = vec![];
+        let start = 12 + (0..9).map(|n| paragraph(n).len() + 1).sum::<usize>();
+        for step in 0..50 {
+            let shift = 28. + step as f32 * 0.13;
+            lib.update(id, Change::Position(start, shift, 0.2)).unwrap();
+            let mut reader = Reader::open(&mut lib, id).unwrap();
+            reader.dictionary.enabled = false;
+            for y in [1., 640.] {
+                let pos = pos2(300., y);
+                let click = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let mut offered = false;
+                for events in [
+                    vec![],
+                    vec![Event::PointerMoved(pos)],
+                    vec![click(true)],
+                    vec![click(false)],
+                ] {
+                    time += 0.6;
+                    let mut input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+                        time: Some(time),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    };
+                    let root = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+                    root.native_pixels_per_point = Some(ratio);
+                    let out = ctx.run(input, |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            reader
+                                .show(ui, &mut lib, &mut Appearance::default(), true, false, false)
+                                .unwrap();
+                        });
+                    });
+                    offered = out.shapes.iter().any(
+                        |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "I Stopped Here"),
+                    );
+                }
+                assert!(reader.bar.is_some(), "{ratio} {shift} {y}");
+                if !offered {
+                    missed.push(format!("{ratio} {shift} {y}"));
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    };
+    std::thread::scope(|threads| {
+        for ratio in [1., 1.25, 1.5, 1.75] {
+            let check = &check;
+            threads.spawn(move || check(ratio));
+        }
+    });
+}
+
+#[test]
+fn the_mark_lands_on_the_line_under_the_pointer() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let paragraph = |n: usize| {
+        let text = if n.is_multiple_of(2) {
+            "It was late, he said; the road (which bends) ended “there” - or here. Well? "
+        } else {
+            "园丁没有日历。她知道「季节」！他说：《花园》很好，她说「是的」。"
+        };
+        format!("Row {n} {}", text.repeat(5)).trim_end().to_owned()
+    };
+    let body: String = (0..6).map(|n| format!("<p>{}</p>", paragraph(n))).collect();
+    let plain = (0..6).fold("Chapter One\n".to_owned(), |text, n| {
+        text + &paragraph(n) + "\n"
+    });
+    let plain: Vec<char> = plain.chars().collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut time = 0.;
+    let mut wrong = vec![];
+    let mut ends = std::collections::HashSet::new();
+    let mut gaps = 0;
+    for width in [560., 610., 760., 900.] {
+        let mut reader = Reader::open(&mut lib, id).unwrap();
+        reader.dictionary.enabled = false;
+        let mut frame = |reader: &mut Reader, lib: &mut Library, wait: f64, events| {
+            time += wait;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 700.))),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    reader
+                        .show(ui, lib, &mut Appearance::default(), true, false, false)
+                        .unwrap();
+                });
+            })
+        };
+        let page = frame(&mut reader, &mut lib, 0.02, vec![]);
+        let mut rows = vec![];
+        for s in &page.shapes {
+            let Shape::Text(t) = &s.shape else {
+                continue;
+            };
+            let text: Vec<char> = t.galley.text().chars().collect();
+            let Some(mut index) = plain.windows(text.len()).position(|w| w == text) else {
+                continue;
+            };
+            for row in &t.galley.rows {
+                let area = Rect::from_min_size(t.pos + row.pos.to_vec2(), row.size);
+                let count = row.glyphs.len();
+                if count > 3 && area.top() > 60. && area.bottom() < s.clip_rect.bottom() + 1.5 {
+                    let middle = |n: usize| {
+                        let x = (row.x_offset(n) + row.x_offset(n + 1)) / 2.;
+                        pos2(area.left() + x, area.center().y)
+                    };
+                    let last = area.left() + row.x_offset(count);
+                    let mut spots = vec![
+                        pos2(area.left() - 14., area.center().y),
+                        middle(0),
+                        middle(count - 1),
+                        pos2(last + 14., area.center().y),
+                    ];
+                    let line: String = plain[index..index + count].iter().collect();
+                    if let Some(gap) = line.find("” - ") {
+                        spots.push(middle(line[..gap].chars().count() + 1));
+                        gaps += 1;
+                    }
+                    rows.push((index..index + count, spots));
+                    let tail: String = plain[index + count - 2..index + count].iter().collect();
+                    ends.extend([format!("^{}", plain[index]), tail]);
+                }
+                index += count;
+            }
+        }
+        assert!(rows.len() > 9, "{width}");
+        for (n, (row, spots)) in rows.iter().enumerate() {
+            for (k, at) in spots.iter().enumerate() {
+                let (button, clicks) = if (n + k).is_multiple_of(3) {
+                    (PointerButton::Primary, 2)
+                } else {
+                    (PointerButton::Secondary, 1)
+                };
+                reader.shut = None;
+                lib.books[0].ribbon = None;
+                frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(*at)]);
+                for pressed in [true, false].repeat(clicks) {
+                    let click = Event::PointerButton {
+                        pos: *at,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    frame(&mut reader, &mut lib, 0.02, vec![click]);
+                }
+                let keys = [true, false].map(|pressed| Event::Key {
+                    key: Key::S,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+                frame(&mut reader, &mut lib, 0.02, keys.to_vec());
+                let mark = lib.books[0].ribbon;
+                if !mark.is_some_and(|mark| row.contains(&mark)) {
+                    let text: String = plain[row.clone()].iter().collect();
+                    wrong.push(format!("{width} {k} {button:?} {mark:?} {row:?} {text}"));
+                }
+            }
+        }
+    }
+    for end in ["^，", "^：", ", ", ". ", "? ", "：《"] {
+        assert!(ends.contains(end), "{end}");
+    }
+    assert!(gaps > 9);
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+
+#[test]
+fn clicks_beside_a_line_take_its_nearest_word() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let said = "- Well, he said, “this is the end.”";
+    let next = format!("{}Row two begins here.", "\u{a0}".repeat(9));
+    let mut picture = Cursor::new(vec![]);
+    image::DynamicImage::new_rgb8(24, 24)
+        .write_to(&mut picture, image::ImageFormat::Png)
+        .unwrap();
+    use base64::Engine as _;
+    let picture = base64::engine::general_purpose::STANDARD.encode(picture.get_ref());
+    let gate = "Wide \u{fffc}\u{2060} gate opens.";
+    let body = format!(
+        "<p>{said}</p><p>Row one ends here.</p><p>{next}</p><p>Wide <image l:href='#a'/> gate opens.</p>"
+    );
+    fs::write(
+        &path,
+        STORY
+            .replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body)
+            .replace(
+                "</body>",
+                &format!("</body><binary id='a'>{picture}</binary>"),
+            ),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    reader.dictionary.enabled = false;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut time = 0.;
+    let mut frame = |reader: &mut Reader, lib: &mut Library, events| {
+        time += 0.02;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        });
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        (out.shapes, copied)
+    };
+    let page = frame(&mut reader, &mut lib, vec![]).0;
+    let spot = |text: &str, n: usize| {
+        let found = page.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == text => {
+                let row = &t.galley.rows[0];
+                assert_eq!(t.galley.rows.len(), 1);
+                let x = (row.x_offset(n) + row.x_offset(n + 1)) / 2.;
+                Some(t.pos + row.pos.to_vec2() + vec2(x, row.size.y / 2.))
+            }
+            _ => None,
+        });
+        found.unwrap()
+    };
+    let press = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let [left, right] = [PointerButton::Primary, PointerButton::Secondary];
+    let last = said.chars().count() - 1;
+    for (at, expected) in [
+        (spot(said, 0), "-"),
+        (spot(said, 0) - vec2(20., 0.), "Well"),
+        (spot(said, 1), "Well"),
+        (spot(said, 16), "said"),
+        (spot(said, last), "”"),
+        (spot(said, last) + vec2(20., 0.), "end"),
+        (spot(said, last) + vec2(400., 0.), "end"),
+        (spot(gate, 5), "Wide"),
+    ] {
+        for (button, clicks) in [(left, 2), (right, 1)] {
+            reader.shut = None;
+            for _ in 0..30 {
+                frame(&mut reader, &mut lib, vec![Event::PointerMoved(at)]);
+            }
+            for pressed in [true, false].repeat(clicks) {
+                frame(&mut reader, &mut lib, vec![press(at, button, pressed)]);
+            }
+            assert!(reader.bar.is_some());
+            let copied = frame(&mut reader, &mut lib, vec![Event::Copy]).1;
+            assert_eq!(copied.as_deref(), Some(expected), "{button:?} {at}");
+        }
+    }
+    let [from, to] = [spot("Row one ends here.", 5), spot(&next, 18)];
+    reader.shut = None;
+    for _ in 0..30 {
+        frame(&mut reader, &mut lib, vec![Event::PointerMoved(from)]);
+    }
+    frame(&mut reader, &mut lib, vec![press(from, left, true)]);
+    frame(&mut reader, &mut lib, vec![Event::PointerMoved(to)]);
+    frame(&mut reader, &mut lib, vec![press(to, left, false)]);
+    let copied = frame(&mut reader, &mut lib, vec![Event::Copy]).1;
+    let start = 12 + said.chars().count() + 1 + 19;
+    for (at, expected) in [
+        (spot(&next, 4), start + 9),
+        (spot(&next, 8), start + 9),
+        (spot(&next, 12), start + 11),
+        (spot("Row one ends here.", 7), start - 13),
+    ] {
+        lib.books[0].ribbon = None;
+        frame(&mut reader, &mut lib, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(&mut reader, &mut lib, vec![press(at, right, pressed)]);
+        }
+        let still = frame(&mut reader, &mut lib, vec![Event::Copy]).1;
+        assert_eq!(still, copied);
+        for pressed in [true, false] {
+            let key = Event::Key {
+                key: Key::S,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut reader, &mut lib, vec![key]);
+        }
+        assert_eq!(lib.books[0].ribbon, Some(expected), "{at}");
+        reader.shut = None;
+        for _ in 0..30 {
+            frame(&mut reader, &mut lib, vec![Event::PointerMoved(from)]);
+        }
+        frame(&mut reader, &mut lib, vec![press(from, left, true)]);
+        frame(&mut reader, &mut lib, vec![Event::PointerMoved(to)]);
+        frame(&mut reader, &mut lib, vec![press(to, left, false)]);
+    }
+}
+
+#[test]
+fn only_lines_in_sight_are_selected_and_marked() {
+    let long = |n: usize| {
+        format!(
+            "Line {n} follows the river past the old mill and the quiet garden, then turns back home before the evening rain, and nobody there minds it."
+        )
+    };
+    let mut body = format!("<epigraph><p>{}</p></epigraph>", long(1));
+    for n in 1..5 {
+        let [plain, quote, text, last] = [0, 1, 2, 6].map(|k| long(n * 10 + k));
+        let cell = [3, 4, 5].map(|k| long(n * 10 + k)).join(" ");
+        body += &format!(
+            "<p>{plain}</p><cite><p>{quote}</p></cite><poem><stanza><v>Verse {n} opens</v><v>Verse {n} ends</v></stanza></poem><subtitle>Part {n}</subtitle><p>{text}</p><table><tr><td>Cell {n}</td><td>{cell}</td></tr></table><p>{last}</p>"
+        );
+    }
+    let body = &body;
+    let check = move |size: Vec2, opening: &str| {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        fs::write(
+            &path,
+            STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", body),
+        )
+        .unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let id = lib.import(&path).unwrap();
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in [
+            "Regular",
+            "Italic",
+            "Bold",
+            "BoldItalic",
+            "SemiBold",
+            "Medium",
+        ] {
+            fonts.families.insert(
+                FontFamily::Name(name.into()),
+                fonts.families[&FontFamily::Proportional].clone(),
+            );
+        }
+        ctx.set_fonts(fonts);
+        let mut time = 0.;
+        let mut frame = |reader: &mut Reader, lib: &mut Library, wait: f64, events| {
+            time += wait;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    reader
+                        .show(ui, lib, &mut Appearance::default(), true, false, false)
+                        .unwrap();
+                });
+            });
+            let copied = out.platform_output.commands.iter().find_map(|c| match c {
+                OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+            let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+            (out.shapes, copied, delay)
+        };
+        let key = |key, modifiers| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        let press = |pos, button, pressed| {
+            vec![Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let mut reader = Reader::open(&mut lib, id).unwrap();
+        let all = key(Key::A, Modifiers::COMMAND);
+        frame(&mut reader, &mut lib, 0.02, all);
+        let plain = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]).1;
+        let plain = plain.unwrap();
+        assert!(plain.is_ascii());
+        let start = plain.find(opening).unwrap();
+        let plain: Vec<char> = plain.chars().collect();
+        lib.update(id, Change::Position(start, 0., 0.1)).unwrap();
+        let mut reader = Reader::open(&mut lib, id).unwrap();
+        reader.dictionary.enabled = false;
+        let mut wrong = vec![];
+        let mut kinds = std::collections::HashSet::new();
+        for turn in 0..3 {
+            if turn > 0 {
+                let down = key(Key::PageDown, Modifiers::NONE);
+                frame(&mut reader, &mut lib, 0.02, down);
+                let began = Instant::now();
+                while frame(&mut reader, &mut lib, 0.02, vec![]).2 < Duration::from_secs(1) {
+                    std::thread::sleep(Duration::from_millis(4));
+                    assert!(began.elapsed() < Duration::from_secs(30));
+                }
+            }
+            let shapes = frame(&mut reader, &mut lib, 0.02, vec![]).0;
+            let mut rows: Vec<(std::ops::Range<usize>, Rect)> = vec![];
+            let mut across = HashMap::new();
+            let mut foot = 0.;
+            for s in &shapes {
+                let Shape::Text(t) = &s.shape else {
+                    continue;
+                };
+                let text: Vec<char> = t.galley.text().chars().collect();
+                let Some(mut index) = plain.windows(text.len()).position(|w| w == text) else {
+                    continue;
+                };
+                foot = s.clip_rect.bottom();
+                for row in &t.galley.rows {
+                    let area = Rect::from_min_size(t.pos + row.pos.to_vec2(), row.size);
+                    if area.bottom() > 7. && area.top() < foot - 1. {
+                        rows.push((index..index + row.glyphs.len(), area));
+                        across.extend((0..row.glyphs.len()).map(|n| {
+                            let middle = (row.x_offset(n) + row.x_offset(n + 1)) / 2.;
+                            (index + n, area.left() + middle)
+                        }));
+                    }
+                    index += row.glyphs.len();
+                }
+            }
+            let floor = size.y - 21.;
+            let lowest = rows.iter().map(|r| r.1.bottom()).fold(0., f32::max);
+            let highest = rows.iter().map(|r| r.1.top()).fold(f32::MAX, f32::min);
+            assert!(rows.len() > 4 && lowest < foot + 1.5, "{size} {turn}");
+            let kind = |range: &std::ops::Range<usize>| {
+                let line = plain[..range.start].iter().rposition(|c| *c == '\n');
+                let line = &plain[line.map_or(0, |n| n + 1)..];
+                line.iter().take(4).collect::<String>()
+            };
+            kinds.extend(rows.iter().map(|r| (turn, kind(&r.0))));
+            let mut spots = vec![];
+            for (range, area) in &rows {
+                spots.extend([6., size.x - 24.].map(|x| pos2(x, area.center().y)));
+                if kind(range) == "Cell" {
+                    spots.push(pos2(area.left() + 30., area.bottom() + 40.));
+                }
+            }
+            let cut = rows
+                .iter()
+                .any(|r| r.1.bottom() == lowest && r.1.left() > size.x / 2.);
+            for x in [6., 40., size.x / 2. + 1., size.x - 24.] {
+                spots.extend([(lowest + 3.).min(floor), floor].map(|y| pos2(x, y)));
+            }
+            for (n, at) in spots.into_iter().enumerate() {
+                let far = |area: &Rect| {
+                    let gap = (area.min - at).max(at - area.max).max(Vec2::ZERO);
+                    (gap.y, gap.x)
+                };
+                let near = rows
+                    .iter()
+                    .map(|r| far(&r.1))
+                    .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+                    .unwrap();
+                let cell = rows.iter().find(|(range, area)| {
+                    kind(range) == "Cell"
+                        && (area.left() - 9.0..size.x / 2.).contains(&at.x)
+                        && (at.y > lowest && cut
+                            || at == pos2(area.left() + 30., area.bottom() + 40.))
+                });
+                let (button, clicks) = if n.is_multiple_of(4) {
+                    (PointerButton::Primary, 2)
+                } else {
+                    (PointerButton::Secondary, 1)
+                };
+                reader.shut = None;
+                lib.books[0].ribbon = None;
+                frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(at)]);
+                for pressed in [true, false].repeat(clicks) {
+                    frame(&mut reader, &mut lib, 0.02, press(at, button, pressed));
+                }
+                frame(&mut reader, &mut lib, 0.02, key(Key::S, Modifiers::NONE));
+                let mark = lib.books[0].ribbon;
+                let row = rows.iter().find(|r| mark.is_some_and(|m| r.0.contains(&m)));
+                let right = row.is_some_and(|r| {
+                    let close = (across[&mark.unwrap()] - at.x).abs() < 40.;
+                    let line = match cell {
+                        Some(cell) => r == cell,
+                        None => far(&r.1) == near,
+                    };
+                    line && (close || !(r.1.left()..r.1.right()).contains(&at.x))
+                });
+                if !right {
+                    let text = mark.map(|m| plain[m..].iter().take(24).collect::<String>());
+                    wrong.push(format!("{size} {turn} {button:?} {at} {text:?}"));
+                }
+            }
+            let middle = rows
+                .iter()
+                .filter(|r| r.0.len() > 12)
+                .min_by_key(|r| (r.1.center().y - size.y / 2.).abs() as i32)
+                .unwrap();
+            let from = pos2(middle.1.left() + 60., middle.1.center().y);
+            for (x, y) in [
+                (size.x - 100., (lowest + 3.).min(floor)),
+                (size.x - 100., size.y + 90.),
+                (size.x - 100., -90.),
+                (120., size.y + 90.),
+                (120., -90.),
+            ] {
+                let to = pos2(x, y);
+                reader.shut = None;
+                lib.books[0].ribbon = None;
+                frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(from)]);
+                for (at, pressed) in [(from, true), (to, false)] {
+                    frame(&mut reader, &mut lib, 0.02, vec![Event::PointerMoved(at)]);
+                    let click = press(at, PointerButton::Primary, pressed);
+                    frame(&mut reader, &mut lib, 0.02, click);
+                }
+                let copied = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]).1;
+                let copied: Vec<char> = copied.unwrap().chars().collect();
+                frame(&mut reader, &mut lib, 0.02, key(Key::S, Modifiers::NONE));
+                let mark = lib.books[0].ribbon;
+                let found = plain.windows(copied.len()).position(|w| w == copied);
+                let ends = found.map(|n| [n, n + copied.len()]).unwrap();
+                let row = rows.iter().find(|r| mark.is_some_and(|m| r.0.contains(&m)));
+                let sight = |n: &usize| rows.iter().any(|r| (r.0.start..r.0.end + 2).contains(n));
+                let edge = row.is_some_and(|r| {
+                    if y < 0. {
+                        ends[0].abs_diff(r.0.start) < 2 && r.1.top() == highest
+                    } else {
+                        ends[1].abs_diff(r.0.end) < 2 && r.1.bottom() == lowest
+                    }
+                });
+                let right = row.is_some() && ends.iter().all(sight) && (edge || x == 120.);
+                if !right {
+                    let copied: String = copied.iter().collect();
+                    wrong.push(format!("{size} {turn} drag {to} {mark:?} {copied}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+        kinds
+    };
+    let [wide, small] = std::thread::scope(|threads| {
+        let wide = threads.spawn(|| check(vec2(900., 700.), "Chapter One"));
+        let small = threads.spawn(|| check(vec2(560., 500.), "Part 1"));
+        [wide, small].map(|thread| thread.join().unwrap())
+    });
+    for kind in ["Line", "Vers", "Part", "Cell"] {
+        assert!((0..3).any(|turn| wide.contains(&(turn, kind.to_owned()))));
+    }
+    let cells = [0, 1, 2].map(|turn| small.contains(&(turn, "Cell".to_owned())));
+    assert_eq!(cells, [true, true, false]);
+}
+
+#[test]
+fn right_clicks_select_words_and_nothing_else() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let paragraph = |n: usize| {
+        format!(
+            "Row {n} holds a quiet garden beside the river, and the long road home bends twice before the water, then it wraps onto a second line with pears."
+        )
+    };
+    let body: String = (0..60)
+        .map(|n| format!("<p>{}</p>", paragraph(n)))
+        .collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    reader.dictionary.enabled = false;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let covered = std::cell::Cell::new(false);
+    let active = std::cell::Cell::new(true);
+    let frame = |reader: &mut Reader, lib: &mut Library, wait: f64, events: Vec<Event>| {
+        time.set(time.get() + wait);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut look = Appearance::default();
+                let [active, covered] = [active.get(), covered.get()];
+                reader
+                    .show(ui, lib, &mut look, active, false, covered)
+                    .unwrap();
+            });
+        });
+        let mut words = vec![];
+        let mut labels = HashMap::new();
+        for s in &out.shapes {
+            if let Shape::Text(t) = &s.shape {
+                if t.galley.text().starts_with("Row ") {
+                    words.push((t.pos, t.galley.clone()));
+                } else {
+                    let middle = t.visual_bounding_rect().center();
+                    labels.insert(t.galley.text().to_owned(), middle);
+                }
+            }
+        }
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        (words, labels, copied, lib.books[0].ribbon)
+    };
+    let press = |pos, button, pressed| {
+        vec![Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    let [left, right] = [PointerButton::Primary, PointerButton::Secondary];
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    let page = frame(&mut reader, &mut lib, 0.01, vec![]).0;
+    let find = |n: usize, words: &str, skip: usize| {
+        let (pos, galley) = &page[n];
+        let at = paragraph(n).find(words).unwrap() + skip;
+        let row = &galley.rows[0];
+        assert!(at < row.glyphs.len());
+        *pos + row.pos.to_vec2() + vec2(row.x_offset(at) + 1., row.size.y / 2.)
+    };
+    let tap = |reader: &mut Reader, lib: &mut Library, at: Pos2, button| {
+        reader.shut = None;
+        frame(reader, lib, 1., vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(reader, lib, 0.02, press(at, button, pressed));
+        }
+        let labels = frame(reader, lib, 0.02, vec![]).1;
+        assert_eq!(reader.bar.is_some(), labels.contains_key("Copy"));
+        labels.contains_key("I Stopped Here")
+    };
+    let [from, to] = [find(1, "garden", 0), find(1, "river", 5)];
+    frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(from)]);
+    frame(&mut reader, &mut lib, 0.02, press(from, left, true));
+    frame(&mut reader, &mut lib, 0.02, vec![Event::PointerMoved(to)]);
+    frame(&mut reader, &mut lib, 0.02, press(to, left, false));
+    let dragged = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]).2;
+    assert_eq!(dragged.as_deref(), Some("garden beside the river"));
+    for at in [find(1, "beside", 3), find(1, "garden", 0)] {
+        assert!(tap(&mut reader, &mut lib, at, right));
+        let copied = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]).2;
+        assert_eq!(copied, dragged);
+    }
+    let road = find(4, "river", 2);
+    assert!(tap(&mut reader, &mut lib, road, right));
+    let bar = reader.bar.unwrap();
+    assert!(tap(&mut reader, &mut lib, bar.center(), right));
+    assert_eq!(reader.bar, Some(bar));
+    for (spot, hidden) in [
+        (pos2(450., 20.), true),
+        (pos2(897., 400.), false),
+        (pos2(450., 698.), false),
+    ] {
+        covered.set(hidden);
+        assert!(!tap(&mut reader, &mut lib, spot, right), "{spot}");
+        covered.set(false);
+        assert!(reader.bar.is_none(), "{spot}");
+    }
+    active.set(false);
+    assert!(!tap(&mut reader, &mut lib, find(2, "quiet", 1), right));
+    active.set(true);
+    let (still, _, copied, _) = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]);
+    assert_eq!(copied.as_deref(), Some("river"));
+    for (now, then) in still.iter().zip(&page) {
+        assert_eq!(now.0, then.0);
+    }
+    for (between, expected) in [(None, Some("quiet")), (Some(right), None)] {
+        let at = find(2, "quiet", 1);
+        reader.shut = None;
+        frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(at)]);
+        let buttons = [Some(left), between, Some(left)];
+        for button in buttons.into_iter().flatten() {
+            for pressed in [true, false] {
+                frame(&mut reader, &mut lib, 0.02, press(at, button, pressed));
+            }
+        }
+        let copied = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]).2;
+        assert_eq!(copied.as_deref(), expected, "{between:?}");
+    }
+    let [from, to] = [find(5, "quiet", 0), find(5, "river", 5)];
+    frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(from)]);
+    frame(&mut reader, &mut lib, 0.02, press(from, left, true));
+    let middle = find(5, "beside", 2);
+    for pressed in [true, false] {
+        frame(&mut reader, &mut lib, 0.02, press(middle, right, pressed));
+        assert!(reader.bar.is_none());
+    }
+    frame(&mut reader, &mut lib, 0.02, vec![Event::PointerMoved(to)]);
+    frame(&mut reader, &mut lib, 0.02, press(to, left, false));
+    let copied = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]).2;
+    assert_eq!(copied.as_deref(), Some("quiet garden beside the river"));
+    frame(&mut reader, &mut lib, 0.02, key(Key::A, Modifiers::COMMAND));
+    for _ in 0..2 {
+        let (_, labels, _, ribbon) =
+            frame(&mut reader, &mut lib, 0.02, key(Key::S, Modifiers::NONE));
+        assert!(!labels.contains_key("I Stopped Here") && ribbon.is_none());
+    }
+    let at = find(3, "quiet", 1);
+    reader.shut = None;
+    frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(at)]);
+    frame(&mut reader, &mut lib, 0.02, press(at, right, true));
+    let (_, labels, ..) = frame(&mut reader, &mut lib, 0.02, press(at, right, false));
+    for (name, shown) in [
+        ("Too long to keep", true),
+        ("I Stopped Here", true),
+        ("Copy", true),
+        ("Keep", false),
+    ] {
+        assert_eq!(labels.contains_key(name), shown, "{name}");
+    }
+    let held = frame(&mut reader, &mut lib, 0.02, key(Key::S, Modifiers::CTRL)).3;
+    assert_eq!(held, None);
+    let ribbon = frame(&mut reader, &mut lib, 0.02, key(Key::S, Modifiers::NONE)).3;
+    let spot = 12 + (0..3).map(|n| paragraph(n).len() + 1).sum::<usize>();
+    assert_eq!(ribbon, Some(spot + paragraph(3).find("quiet").unwrap() + 1));
+    let copied = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]).2;
+    assert_eq!(copied, None);
+    let again = frame(&mut reader, &mut lib, 0.02, key(Key::S, Modifiers::NONE)).3;
+    assert_eq!(again, ribbon);
+    let wheel = Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., -3.),
+        modifiers: Modifiers::NONE,
+    };
+    let began = Instant::now();
+    frame(&mut reader, &mut lib, 0.02, vec![wheel.clone()]);
+    let at = pos2(300., 350.);
+    let mut caught = false;
+    while !caught {
+        assert!(began.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(2));
+        let before = frame(&mut reader, &mut lib, 0.02, vec![]).0;
+        caught = before[0].1.text() != page[0].1.text() || before[0].0 != page[0].0;
+    }
+    frame(&mut reader, &mut lib, 0.02, press(at, right, true));
+    let stopped = frame(&mut reader, &mut lib, 0.02, press(at, right, false)).0;
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(4));
+        let (now, labels, ..) = frame(&mut reader, &mut lib, 0.02, vec![]);
+        assert!(labels.contains_key("I Stopped Here"));
+        assert_eq!(now[0].0, stopped[0].0);
+    }
+    let copied = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy])
+        .2
+        .unwrap();
+    assert!(!copied.is_empty() && copied.chars().all(|c| c.is_alphanumeric()));
+    assert!(tap(&mut reader, &mut lib, at, right));
+    let spot = reader.bar.unwrap().center();
+    let mut events = press(spot, right, true);
+    events.push(Event::PointerMoved(spot + vec2(0., 160.)));
+    reader.shut = None;
+    frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(spot)]);
+    frame(&mut reader, &mut lib, 0.02, events);
+    frame(&mut reader, &mut lib, 0.02, press(spot, right, false));
+    assert!(reader.bar.is_some_and(|bar| bar.contains(spot)));
+    let again = frame(&mut reader, &mut lib, 0.02, vec![Event::Copy]).2;
+    assert_eq!(again.unwrap(), copied);
+    assert!(tap(&mut reader, &mut lib, at, right));
+    for turned in [false, true] {
+        reader.shut = None;
+        frame(&mut reader, &mut lib, 1., vec![Event::PointerMoved(spot)]);
+        let mut events = press(spot, right, true);
+        events.extend(turned.then(|| wheel.clone()));
+        frame(&mut reader, &mut lib, 0.02, events);
+        frame(&mut reader, &mut lib, 0.02, press(spot, right, false));
+        assert_eq!(reader.bar.is_none(), turned);
+    }
+}
+
+#[test]
+fn stopped_line_stays_one_line_in_every_layout() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let filler = "Slow roots drink the patient rain and the old wall keeps its warmth";
+    let body = format!(
+        "<p>Zebra {filler} until {filler}.</p><p>{filler}, {filler}, walnut {filler} and then {filler}, yonder.</p><table><tr><td>April</td><td>Onions with {filler} and a cinder path beside them</td></tr></table><p>{filler}.</p>"
+    );
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let mut time = 0.;
+    let mut frame = |reader: &mut Reader,
+                     lib: &mut Library,
+                     [width, ratio]: [f32; 2],
+                     zoom: i32,
+                     events: Vec<Event>| {
+        time += 1.;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 4000.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(ratio);
+        let mut look = Appearance {
+            zoom,
+            ..Appearance::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader.show(ui, lib, &mut look, true, false, false).unwrap();
+            });
+        })
+    };
+    let line = |out: &FullOutput, word: &str| {
+        let found = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) => {
+                let text = t.galley.text();
+                let at = text[..text.find(word)?].chars().count() + word.len() / 2;
+                let mut index = 0;
+                t.galley.rows.iter().find_map(|row| {
+                    let begun = index;
+                    index += row.glyphs.len();
+                    let left = t.pos + row.pos.to_vec2();
+                    (begun..index).contains(&at).then(|| {
+                        let middle = vec2(row.x_offset(at - begun) + 1., row.size.y / 2.);
+                        (left + middle, Rect::from_min_size(left, row.size))
+                    })
+                })
+            }
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("{word}"))
+    };
+    let mut wrapped = std::collections::HashSet::new();
+    for word in ["Chapter", "Zebra", "walnut", "yonder", "cinder"] {
+        let mut reader = Reader::open(&mut lib, id).unwrap();
+        let page = frame(&mut reader, &mut lib, [900., 1.], 100, vec![]);
+        let at = line(&page, word).0;
+        for pressed in [true, false] {
+            let click = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut reader, &mut lib, [900., 1.], 100, vec![click]);
+        }
+        let keys = [true, false].map(|pressed| Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        frame(&mut reader, &mut lib, [900., 1.], 100, keys.to_vec());
+        for width in [560., 900., 1500.] {
+            for (zoom, ratio) in [(75, 1.), (100, 1.25), (135, 1.5), (200, 2.), (100, 1.)] {
+                let case = format!("{word} {width} {zoom} {ratio}");
+                let shown = frame(&mut reader, &mut lib, [width, ratio], zoom, vec![]);
+                let (at, row) = line(&shown, word);
+                let mut edges = vec![];
+                let mut band = Rect::NOTHING;
+                for s in &shown.shapes {
+                    if let Shape::Mesh(mesh) = &s.shape {
+                        for quad in mesh.vertices.chunks(4) {
+                            let area = Rect::from_two_pos(quad[0].pos, quad[3].pos);
+                            band = band.union(area);
+                            if quad[0].color.a() == 255 {
+                                edges.push(area);
+                            }
+                        }
+                    }
+                }
+                assert!(edges.len() as f32 > row.height() * ratio * 0.9, "{case}");
+                assert!(edges.windows(2).all(|pair| {
+                    (pair[0].bottom() - pair[1].top()).abs() < 0.01
+                        && pair[0].left() == pair[1].left()
+                }));
+                assert!((band.center().y - at.y).abs() < 1.2, "{case} {band:?} {at}");
+                assert!(band.height() < row.height(), "{case}");
+                assert!(band.left() < row.left() && band.left() >= 0., "{case}");
+                assert!(band.right() <= width - 17.5, "{case} {band:?}");
+                let column = (width - 64.).min(960.);
+                let start = (width - column) / 2.;
+                let (start, wide) = if word == "cinder" {
+                    (start + column / 2., column / 2.)
+                } else {
+                    (start - 9., column + 18.)
+                };
+                assert!((band.left() - start).abs() < 0.6, "{case} {band:?} {start}");
+                assert!((band.width() - wide).abs() < 1.6, "{case} {band:?} {wide}");
+                wrapped.insert((word, row.top() as i32));
+            }
+        }
+    }
+    assert!(wrapped.len() > 20, "{wrapped:?}");
+}
+
+#[test]
+fn stopped_line_moves_exactly_with_its_words() {
+    let paragraph = |n: usize| {
+        format!(
+            "Row {n} holds a quiet garden beside the river, and the long road home bends twice before the water, then it wraps onto a second line."
+        )
+    };
+    let plain = (0..90).fold("Chapter One\n".to_owned(), |text, n| {
+        text + &paragraph(n) + "\n"
+    });
+    let glide = |ratio: f32| {
+        let home = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let path = home.path().join("test.fb2");
+        let body: String = (0..90)
+            .map(|n| format!("<p>{}</p>", paragraph(n)))
+            .collect();
+        fs::write(
+            &path,
+            STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+        )
+        .unwrap();
+        let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let id = lib.import(&path).unwrap();
+        let marked = paragraph(3);
+        let place = plain.find(&marked).unwrap() + marked.find("second").unwrap();
+        lib.update(id, Change::Ribbon(Some(place))).unwrap();
+        let mut reader = Reader::open(&mut lib, id).unwrap();
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        for name in ["Regular", "Italic", "Bold", "BoldItalic"] {
+            fonts.families.insert(
+                FontFamily::Name(name.into()),
+                fonts.families[&FontFamily::Proportional].clone(),
+            );
+        }
+        ctx.set_fonts(fonts);
+        let mut drift = 0f32;
+        let mut held: Option<[f32; 2]> = None;
+        let mut drifts = vec![];
+        let mut tips = 0;
+        let [mut still, mut turns] = [0; 2];
+        let began = Instant::now();
+        while turns < 4 || still < 3 || drifts.len() < 60 {
+            assert!(began.elapsed() < Duration::from_secs(30));
+            let turn = still > 2 || turns == 0;
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+                focused: true,
+                ..Default::default()
+            };
+            if turn {
+                turns += 1;
+                still = 0;
+                input.events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0., if turns % 2 == 0 { 1. } else { -1. }),
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(ratio);
+            reader.laid = None;
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    reader
+                        .show(ui, &mut lib, &mut Appearance::default(), true, true, false)
+                        .unwrap();
+                });
+                drift = reader.drift.take().map_or(0., |d| -d.3 * ratio);
+            });
+            if turns == 1 && reader.laid.is_some() {
+                continue;
+            }
+            still = if drift > 0. { 0 } else { still + 1 };
+            let row = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == marked => {
+                    let row = &t.galley.rows[1];
+                    let top = (t.pos.y * ratio).round() - drift + row.pos.y * ratio;
+                    Some([top, top + row.size.y * ratio])
+                }
+                _ => None,
+            });
+            let [top, bottom] = row.unwrap();
+            let mut strips = vec![];
+            for s in &out.shapes {
+                if let Shape::Mesh(mesh) = &s.shape {
+                    for quad in mesh.vertices.chunks(4) {
+                        let area = Rect::from_two_pos(quad[0].pos, quad[3].pos) * ratio;
+                        for x in [area.left(), area.right(), area.top(), area.bottom()] {
+                            assert!((x - x.round()).abs() < 0.01, "{area:?}");
+                        }
+                        strips.push((area, f32::from(quad[0].color.a()) / 255.));
+                    }
+                }
+            }
+            let edge = strips[0].0.left();
+            let mut solid = strips.iter().filter(|s| s.0.left() == edge);
+            let first = *solid.next().unwrap();
+            let last = *solid.next_back().unwrap();
+            assert_eq!(first.0.width(), (3.5 * ratio).round());
+            let edges = [first.0.bottom() - first.1, last.0.top() + last.1];
+            let gaps = [edges[0] - top, bottom - edges[1]];
+            let then = *held.get_or_insert(gaps);
+            for (now, then) in gaps.into_iter().zip(then) {
+                assert!((now - then).abs() < 0.02, "{ratio} {drift} {now} {then}");
+                assert!(now > -0.6 && now < 3., "{ratio} {now}");
+            }
+            let height = edges[1] - edges[0];
+            let far = strips.iter().map(|s| s.0.right()).fold(0., f32::max);
+            let full = strips
+                .iter()
+                .find(|s| s.0.width() > 99. && s.0.top() > top + height / 3.)
+                .unwrap()
+                .1;
+            for (area, _) in strips.iter().filter(|s| s.0.width() > 99.) {
+                let y = area.center().y;
+                if area.top() < edges[0] || area.bottom() > edges[1] {
+                    continue;
+                }
+                let part = strips
+                    .iter()
+                    .find(|s| s.0.top() == area.top() && s.0.left() == area.right())
+                    .map_or(0., |s| s.1 / full);
+                let tip = area.right() + part;
+                let slant = ((y - edges[0]) / height * 2. - 1.).abs();
+                let expected = far - height * 0.32 * (1. - slant);
+                assert!((tip - expected).abs() < 0.05, "{ratio} {tip} {expected}");
+                tips += 1;
+            }
+            if drift > 0. {
+                drifts.push(drift);
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(tips > 1000, "{tips}");
+        for part in [0.0..0.3, 0.3..0.7, 0.7..1.0] {
+            assert!(drifts.iter().any(|d| part.contains(d)), "{drifts:?}");
+        }
+    };
+    std::thread::scope(|threads| {
+        for ratio in [1., 1.25, 1.5] {
+            let glide = &glide;
+            threads.spawn(move || glide(ratio));
+        }
+    });
+}
+
+#[test]
+fn stopped_line_keeps_every_page_readable() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let kept = Passage {
+        start: 18,
+        stop: 24,
+        words: "& last".into(),
+        thoughts: vec![],
+        kept: 1,
+        seen: 0,
+        resting: false,
+    };
+    lib.update(id, Change::Passages(vec![kept])).unwrap();
+    lib.update(id, Change::Ribbon(Some(13))).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Regular", "Italic", "Bold", "BoldItalic"] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let level = |rgb: [f32; 3]| {
+        let [r, g, b] = rgb.map(|v| {
+            let v = v / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let contrast = |a: [f32; 3], b: [f32; 3]| {
+        let [a, b] = [level(a), level(b)];
+        a.max(b) / a.min(b)
+    };
+    let mut pages: Vec<([u8; 3], [u8; 3])> = THEMES.iter().map(|t| (t.1, t.2)).collect();
+    let mut seed = 7u32;
+    while pages.len() < 400 {
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        pages.push(([(); 3].map(|_| next()), [(); 3].map(|_| next())));
+    }
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let mut tints = std::collections::HashSet::new();
+    let mut washes = std::collections::HashSet::new();
+    for (n, (paper, ink)) in pages.into_iter().enumerate() {
+        let mut look = Appearance {
+            paper,
+            ink,
+            ..Appearance::default()
+        };
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            focused: true,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, &mut lib, &mut look, true, false, false)
+                    .unwrap();
+            });
+        });
+        let quads: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            })
+            .flat_map(|mesh| mesh.vertices.chunks(4))
+            .map(|c| (Rect::from_two_pos(c[0].pos, c[3].pos), c[0].color))
+            .collect();
+        let [paper, ink] = [paper, ink].map(|rgb| rgb.map(f32::from));
+        let over = |under: [f32; 3], c: Color32| {
+            let left = 1. - f32::from(c.a()) / 255.;
+            [
+                f32::from(c.r()) + under[0] * left,
+                f32::from(c.g()) + under[1] * left,
+                f32::from(c.b()) + under[2] * left,
+            ]
+        };
+        let edge = quads.iter().find(|q| q.1.a() == 255).unwrap().1;
+        let edge = [edge.r(), edge.g(), edge.b()].map(f32::from);
+        let [brick, coral] = [[154., 56., 36.], [226., 138., 106.]];
+        let best = contrast(paper, brick).max(contrast(paper, coral));
+        assert_eq!(contrast(paper, edge), best, "{n}");
+        let own = contrast(paper, ink);
+        let floor = 4.5f32.min(own * 0.9);
+        let band = quads.iter().find(|q| q.0.width() > 700.).unwrap().1;
+        let reached = contrast(over(paper, band), ink);
+        assert!(reached >= floor - 0.05, "{n} {reached} {floor}");
+        let gold = quads
+            .iter()
+            .find(|q| q.0.height() > 9. && q.0.width() < 300.);
+        if let Some((_, gold)) = gold {
+            let both = contrast(over(over(paper, band), *gold), ink);
+            assert!(both >= floor - 0.05, "{n} {both} {floor}");
+            washes.insert(gold.a());
+        }
+        if n < 4 {
+            assert!(best > 3. && band.a() == 61 && gold.is_some(), "{n}");
+        }
+        tints.insert(band.a());
+    }
+    assert!(tints.len() > 3 && washes.len() > 3, "{tints:?} {washes:?}");
+}
+
+#[test]
+fn stopped_line_unrolls_when_the_book_opens_and_then_rests() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let line = "Slow roots drink the patient rain.";
+    let body = format!("<p>{line}</p>").repeat(8);
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Regular", "Italic", "Bold", "BoldItalic"] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let frame = |reader: &mut Reader, lib: &mut Library, animate: bool| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            focused: true,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, animate, false)
+                    .unwrap();
+            });
+        });
+        let middles: Vec<f32> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == line => Some(t.pos.y + t.galley.size().y / 2.),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(middles.len(), 8);
+        let mut bands = [(0f32, 0); 8];
+        for s in &out.shapes {
+            if let Shape::Mesh(mesh) = &s.shape {
+                for quad in mesh.vertices.chunks(4) {
+                    let area = Rect::from_two_pos(quad[0].pos, quad[3].pos);
+                    let near = |y: &f32| (y - area.center().y).abs() < 20.;
+                    let row = &mut bands[middles.iter().position(near).unwrap()];
+                    *row = (row.0.max(area.right()), row.1.max(quad[0].color.a()));
+                }
+            }
+        }
+        let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+        (bands, delay)
+    };
+    let place = |n: usize| 12 + n * (line.len() + 1) + 5;
+    let calm = Duration::from_secs(60);
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    for _ in 0..3 {
+        frame(&mut reader, &mut lib, true);
+    }
+    let none = [(0., 0); 8];
+    let (bands, delay) = frame(&mut reader, &mut lib, true);
+    assert!(bands == none && delay > calm);
+    lib.update(id, Change::Ribbon(Some(place(2)))).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let begun = Instant::now();
+    let (bands, delay) = frame(&mut reader, &mut lib, true);
+    let due = reader.laid.unwrap();
+    assert!(due > begun + Duration::from_millis(200) && delay < calm);
+    assert!(due < Instant::now() + Duration::from_millis(300));
+    assert!(bands == none || Instant::now() > due);
+    for age in [0, 40, 90, 160, 260, 380] {
+        let at = Instant::now() - Duration::from_millis(age);
+        reader.laid = Some(at);
+        let least = at.elapsed();
+        let (bands, delay) = frame(&mut reader, &mut lib, true);
+        let most = at.elapsed();
+        let [least, most] = [least, most].map(|age| {
+            let t = (age.as_secs_f32() / 0.48).min(1.);
+            23. + 854. * (1. - (1. - t).powi(3))
+        });
+        assert!(delay < calm || reader.laid.is_none());
+        let width = bands[2].0.max(23.);
+        assert!((least - 2.0..most + 2.).contains(&width), "{width} {age}");
+    }
+    reader.laid = Some(Instant::now() - Duration::from_secs(1));
+    frame(&mut reader, &mut lib, true);
+    assert!(reader.laid.is_none());
+    frame(&mut reader, &mut lib, true);
+    let (whole, delay) = frame(&mut reader, &mut lib, true);
+    assert!(delay > calm && (whole[2].0 - 877.).abs() < 1. && whole[2].1 == 255);
+    lib.update(id, Change::Ribbon(Some(place(4)))).unwrap();
+    frame(&mut reader, &mut lib, true);
+    assert_eq!(reader.loose.map(|l| l.0), Some(place(2)));
+    let at = Instant::now() - Duration::from_millis(80);
+    reader.laid = Some(at);
+    reader.loose = Some((place(2), at, 1.));
+    let (bands, _) = frame(&mut reader, &mut lib, true);
+    if at.elapsed() < Duration::from_millis(190) {
+        assert!((1..160).contains(&bands[2].1), "{bands:?}");
+        assert!((bands[2].0 - whole[2].0).abs() < 1. && bands[4].0 > 100.);
+        assert!(bands[4].0 < 870. && bands[4].1 == 255, "{bands:?}");
+    }
+    let past = Instant::now() - Duration::from_secs(1);
+    reader.laid = Some(past);
+    reader.loose = Some((place(2), past, 1.));
+    frame(&mut reader, &mut lib, true);
+    frame(&mut reader, &mut lib, true);
+    let (bands, delay) = frame(&mut reader, &mut lib, true);
+    assert!(delay > calm && bands[2].1 == 0 && bands[4] == whole[2]);
+    lib.update(id, Change::Ribbon(None)).unwrap();
+    frame(&mut reader, &mut lib, true);
+    assert!(reader.laid.is_none() && reader.loose.is_some());
+    reader.loose = Some((place(4), past, 1.));
+    for _ in 0..2 {
+        frame(&mut reader, &mut lib, true);
+    }
+    let (bands, delay) = frame(&mut reader, &mut lib, true);
+    assert!(bands == none && delay > calm);
+    lib.update(id, Change::Ribbon(Some(place(6)))).unwrap();
+    frame(&mut reader, &mut lib, true);
+    lib.update(id, Change::Ribbon(None)).unwrap();
+    let at = Instant::now() - Duration::from_millis(90);
+    reader.laid = Some(at);
+    let (bands, _) = frame(&mut reader, &mut lib, true);
+    let grown = (at.elapsed().as_secs_f32() / 0.48).min(1.);
+    let most = 23. + 854. * (1. - (1. - grown).powi(3));
+    assert!((400.0..most + 2.).contains(&bands[6].0), "{bands:?} {most}");
+    let (still, _) = frame(&mut reader, &mut lib, true);
+    assert!(reader.loose.is_none() || still[6].0 == bands[6].0);
+    for spot in [Some(place(1)), Some(place(5)), None, Some(place(3))] {
+        lib.update(id, Change::Ribbon(spot)).unwrap();
+        for _ in 0..3 {
+            let (bands, _) = frame(&mut reader, &mut lib, false);
+            let lit: Vec<_> = (0..bands.len()).filter(|n| bands[*n].1 > 0).collect();
+            let expected: Vec<_> = spot.iter().map(|at| (at - 12) / (line.len() + 1)).collect();
+            assert_eq!(lit, expected);
+            assert!(lit.iter().all(|n| bands[*n] == whole[2]));
+        }
+        assert!(reader.laid.is_none() && reader.loose.is_none());
+    }
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    assert_eq!(frame(&mut reader, &mut lib, false).0[3], whole[2]);
+}
+
+#[test]
+fn failed_marks_leave_the_selection_for_another_try() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    fs::write(&path, STORY.replace("First", "Quiet garden paths")).unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let meta = lib.books[0].dir.join("metadata.db");
+    let away = meta.with_extension("away");
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    reader.dictionary.enabled = false;
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.reader = Some(reader);
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Display",
+        "Inter",
+        "Strong",
+        "SemiBold",
+        "Medium",
+        "Bold",
+        "Regular",
+        "Italic",
+        "BoldItalic",
+    ] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut window = eframe::Frame::_new_kittest();
+    let time = std::cell::Cell::new(0.);
+    let mut frame = |app: &mut App, events: Vec<Event>| {
+        time.set(time.get() + 0.01);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.update(ctx, &mut window))
+    };
+    let key = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let page = frame(&mut app, vec![]);
+    app.reader.as_mut().unwrap().opened -= Duration::from_secs(1);
+    frame(&mut app, vec![]);
+    let at = page
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text().starts_with("Quiet garden paths") => {
+                let row = &t.galley.rows[0];
+                Some(t.pos + row.pos.to_vec2() + vec2(row.x_offset(8), row.size.y / 2.))
+            }
+            _ => None,
+        })
+        .unwrap();
+    for (title, ribbon) in [
+        ("Couldn’t mark this line\n", Some(20)),
+        ("Couldn’t remove this mark\n", None),
+    ] {
+        let last = app.lib.as_ref().unwrap().books[0].ribbon;
+        app.reader.as_mut().unwrap().shut = None;
+        for pressed in [true, false] {
+            let click = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut app, vec![Event::PointerMoved(at), click]);
+        }
+        fs::rename(&meta, &away).unwrap();
+        for _ in 0..2 {
+            assert!(app.reader.as_ref().unwrap().bar.is_some());
+            frame(&mut app, key(Key::S));
+            assert!(app.error.starts_with(title), "{}", app.error);
+            assert_eq!(app.lib.as_ref().unwrap().books[0].ribbon, last);
+            frame(&mut app, vec![]);
+            assert!(app.reader.as_ref().unwrap().bar.is_none());
+            frame(&mut app, key(Key::Escape));
+            assert!(app.error.is_empty() && app.reader.is_some());
+            frame(&mut app, vec![]);
+        }
+        fs::rename(&away, &meta).unwrap();
+        frame(&mut app, key(Key::S));
+        assert!(app.error.is_empty());
+        assert_eq!(app.lib.as_ref().unwrap().books[0].ribbon, ribbon);
+        frame(&mut app, vec![]);
+        assert!(app.reader.as_ref().unwrap().bar.is_none());
+    }
+}
+
+#[test]
+fn books_open_where_reading_stopped_and_never_at_the_mark() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let body: String = (0..120)
+        .map(|n| format!("<p>Row {n} holds a quiet garden beside the river.</p>"))
+        .collect();
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in [
+        "Regular",
+        "Italic",
+        "Bold",
+        "BoldItalic",
+        "SemiBold",
+        "Medium",
+    ] {
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+    }
+    ctx.set_fonts(fonts);
+    let time = std::cell::Cell::new(0.);
+    let frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        time.set(time.get() + 0.6);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+            time: Some(time.get()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        });
+        let mut rows = vec![];
+        let mut marked = false;
+        for s in &out.shapes {
+            match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with("Row ") => {
+                    rows.push((t.galley.text().to_owned(), t.pos));
+                }
+                Shape::Mesh(_) => marked = true,
+                _ => {}
+            }
+        }
+        let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+        (rows, marked, delay)
+    };
+    let key = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let rest = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        let began = Instant::now();
+        let mut shown = frame(reader, lib, events);
+        while shown.2 < Duration::from_secs(60) {
+            assert!(began.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(4));
+            shown = frame(reader, lib, vec![]);
+        }
+        shown
+    };
+    let place = |lib: &Library| {
+        let books = "SELECT anchor||' '||shift||' '||progress FROM books";
+        let place = lib.db.query_row(books, [], |r| r.get::<_, String>(0));
+        place.unwrap()
+    };
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    for _ in 0..2 {
+        rest(&mut reader, &mut lib, key(Key::PageDown));
+    }
+    let (rows, marked, _) = rest(&mut reader, &mut lib, vec![]);
+    let saved = place(&lib);
+    assert!(!marked);
+    let at = rows[3].1 + vec2(60., 12.);
+    for pressed in [true, false] {
+        let click = Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut reader, &mut lib, vec![click]);
+    }
+    let after = rest(&mut reader, &mut lib, key(Key::S));
+    assert!(after.1 && after.0 == rows && place(&lib) == saved);
+    let ribbon = lib.books[0].ribbon;
+    assert!(ribbon.is_some());
+    for turn in [Key::PageDown, Key::PageUp, Key::PageUp] {
+        let last = rest(&mut reader, &mut lib, key(turn)).0;
+        let saved = place(&lib);
+        drop(reader);
+        drop(lib);
+        lib = Library::open(home.path(), root.path(), None, true).unwrap();
+        assert_eq!(lib.books[0].ribbon, ribbon);
+        reader = Reader::open(&mut lib, id).unwrap();
+        let (shown, marked, _) = rest(&mut reader, &mut lib, vec![]);
+        assert_eq!(shown, last);
+        assert_eq!(place(&lib), saved);
+        assert_eq!(marked, shown.iter().any(|row| row.0 == rows[3].0));
+        lib.update(id, Change::Ribbon(None)).unwrap();
+        let mut plain = Reader::open(&mut lib, id).unwrap();
+        assert_eq!(rest(&mut plain, &mut lib, vec![]).0, last);
+        lib.update(id, Change::Ribbon(ribbon)).unwrap();
+        assert_eq!(place(&lib), saved);
+    }
+}
+
+#[test]
+fn selection_bar_fits_the_smallest_window() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let path = home.path().join("test.fb2");
+    let line = "Slow roots drink the patient rain.";
+    let body = format!("<p>{line}</p>").repeat(200);
+    fs::write(
+        &path,
+        STORY.replace("<p>First &amp; <emphasis>last</emphasis>.</p>", &body),
+    )
+    .unwrap();
+    let mut lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let id = lib.import(&path).unwrap();
+    let mut reader = Reader::open(&mut lib, id).unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for (key, bytes) in [
+        (
+            "Medium",
+            include_bytes!(concat!(env!("OUT_DIR"), "/Inter-500.ttf")).as_slice(),
+        ),
+        (
+            "SemiBold",
+            include_bytes!(concat!(env!("OUT_DIR"), "/Inter-600.ttf")).as_slice(),
+        ),
+        (
+            "Regular",
+            include_bytes!("../fonts/OpenSans-Regular.ttf").as_slice(),
+        ),
+        (
+            "Bold",
+            include_bytes!("../fonts/OpenSans-Bold.ttf").as_slice(),
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(key.into(), FontData::from_static(bytes).into());
+        let mut family = fonts.families[&FontFamily::Proportional].clone();
+        family.insert(0, key.into());
+        fonts.families.insert(FontFamily::Name(key.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut time = 0.;
+    let mut frame = |reader: &mut Reader, lib: &mut Library, events: Vec<Event>| {
+        time += 1.;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 640.))),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                reader
+                    .show(ui, lib, &mut Appearance::default(), true, false, false)
+                    .unwrap();
+            });
+        })
+    };
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for (whole, mark, expected) in [
+        (
+            false,
+            None,
+            vec!["Keep", "Add Thought", "I Stopped Here", "Copy"],
+        ),
+        (
+            false,
+            Some(20),
+            vec!["Keep", "Add Thought", "Remove Mark", "Copy"],
+        ),
+        (
+            true,
+            None,
+            vec!["Too long to keep", "I Stopped Here", "Copy"],
+        ),
+    ] {
+        lib.update(id, Change::Ribbon(mark)).unwrap();
+        for x in [40., 200., 440.] {
+            let page = frame(&mut reader, &mut lib, vec![]);
+            let first = page.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == line => Some(t.pos.y + 16.),
+                _ => None,
+            });
+            let at = pos2(x, first.unwrap());
+            if whole {
+                let all = Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                };
+                frame(&mut reader, &mut lib, vec![all]);
+            }
+            for pressed in [true, false] {
+                frame(&mut reader, &mut lib, vec![press(at, pressed)]);
+            }
+            let shown = frame(&mut reader, &mut lib, vec![]);
+            let bar = reader.bar.unwrap();
+            assert!(bar.left() >= 12. && bar.right() <= 540., "{bar:?}");
+            assert!(bar.top() >= 56. && bar.bottom() < 600., "{bar:?}");
+            let mut last = bar.left() + 11.;
+            for name in &expected {
+                let area = shown.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == *name => Some(t.visual_bounding_rect()),
+                    _ => None,
+                });
+                let area = area.unwrap_or_else(|| panic!("{name}"));
+                assert!(bar.contains_rect(area) && area.left() > last, "{name}");
+                last = area.right() + 20.;
+            }
+            assert!(last < bar.right() + 10., "{last} {bar:?}");
+            let escape = Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            reader.shut = None;
+            frame(&mut reader, &mut lib, vec![escape]);
+        }
+    }
 }

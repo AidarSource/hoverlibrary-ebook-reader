@@ -4,6 +4,8 @@ HoverLibrary is an EPUB and FB2 ebook reader with a built-in English dictionary.
 
 **Windows:** open the [latest release](https://github.com/AidarSource/hoverlibrary-ebook-reader/releases/latest) and download `HoverLibrary-Windows-Setup.exe`. The macOS app and the Linux beta are on the same page.
 
+[![Buy me a coffee](docs/coffee.svg)](https://ko-fi.com/switch336024)
+
 ## Screenshots
 
 ### Library
@@ -33,6 +35,7 @@ HoverLibrary is an EPUB and FB2 ebook reader with a built-in English dictionary.
 ## Features
 
 - Read offline and resume where you left off.
+- Double-click or right-click a word and choose **I Stopped Here**, or press `S`, to highlight the line where you stopped reading. Each book keeps one such line. It never changes the page where the book opens.
 - Select a passage and press `H` to keep it, or `N` to add a thought. The **Notebook** lists every passage by book and opens the book at that place.
 - Double-click a word, keep holding and drag to select more whole words.
 - Kept passages return to the Library screen, one a day at most, so you can add what you think now. This needs a window at least 1,120 pixels wide. **Let It Rest** stops a passage from returning.

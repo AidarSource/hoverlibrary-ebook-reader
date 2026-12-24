@@ -1,5 +1,12 @@
 # Changes
 
+## v1.0.7
+
+- **I Stopped Here:** double-click or right-click a word and press `S` to highlight the line where you stopped reading.
+- Each book keeps one such line and still opens on the page you left.
+- Selecting beside a line stays on that line and never includes lines out of view.
+- **Buy me a coffee:** a small cup in the corner of the Library screen opens the Ko-fi page.
+
 ## v1.0.6
 
 - **Notebook:** select a passage and press `H` to keep it, or `N` to add a thought. The new Notebook page lists every passage by book.

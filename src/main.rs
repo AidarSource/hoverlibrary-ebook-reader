@@ -342,6 +342,9 @@ struct App {
     shelf_grip: Option<f32>,
     lifts: HashMap<i64, f32>,
     lift_at: Option<Instant>,
+    treated: Option<Instant>,
+    treating: bool,
+    steam: f32,
     fade: Vec<epaint::ClippedShape>,
     shown: HashMap<LayerId, (Vec<epaint::ClippedShape>, Instant)>,
     dismissal: Option<(Vec<epaint::ClippedShape>, Instant)>,
@@ -405,6 +408,9 @@ impl App {
             shelf_grip: None,
             lifts: HashMap::new(),
             lift_at: None,
+            treated: None,
+            treating: false,
+            steam: 0.,
             fade: vec![],
             textures: vec![],
             start: Instant::now(),
@@ -1767,7 +1773,7 @@ impl eframe::App for App {
                         }
                     }
                     if let Some(reason) = reader.fault.take() {
-                        self.error = format!("Couldn’t keep this passage\n{reason}");
+                        self.error = reason;
                     }
                     if let Some(start) = reader.think.take() {
                         reflect = Some((reader.id, start));
@@ -3822,6 +3828,150 @@ impl eframe::App for App {
                     }
                 }
                 let view = Rect::from_min_max(screen.min + vec2(16., header), screen.max);
+                let treat = Id::new("coffee");
+                let saucer = ctx.read_response(treat).map_or(Rect::NOTHING, |r| r.rect);
+                if ctx.input(|i| i.pointer.primary_pressed()) {
+                    self.treating = origin.is_some_and(|p| saucer.contains(p));
+                }
+                let launch = self.launch;
+                let mut coffee = |ui: &mut Ui, tight: bool| {
+                    let last = ctx.read_response(treat);
+                    let live = active && !menu && edge_zone.is_none();
+                    let over = live && last.as_ref().is_some_and(|r| r.hovered());
+                    let down = over && last.is_some_and(|r| r.is_pointer_button_down_on());
+                    let warm = self
+                        .treated
+                        .is_some_and(|at| now.duration_since(at).as_secs_f32() < 2.);
+                    let [open, glow, press, full] = [
+                        ("open", over || !tight, 0.24),
+                        ("glow", over, 0.12),
+                        ("press", down, 0.06),
+                        ("full", over || warm, 0.6),
+                    ]
+                    .map(|(name, on, time)| {
+                        ctx.animate_bool_with_time_and_easing(
+                            treat.with(name),
+                            on,
+                            if animate { time } else { 0. },
+                            emath::easing::cubic_out,
+                        )
+                    });
+                    let ink = Color32::from_rgb(116, 71, 44);
+                    let label = ui.painter().layout_no_wrap(
+                        "Buy me a coffee".into(),
+                        FontId::new(14., FontFamily::Name("SemiBold".into())),
+                        ink,
+                    );
+                    let corner = screen.max - vec2(40., 24.);
+                    let size = vec2(40. + (label.size().x + 18.) * open, 40.);
+                    let area = Rect::from_min_max(corner - size, corner);
+                    ui.interact(area, treat, Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Open ko-fi.com/switch336024 in your browser.");
+                    let place = Rect::from_center_size(
+                        area.center(),
+                        size * if animate { 1. - 0.035 * press } else { 1. },
+                    );
+                    let mut p = ui.painter().clone();
+                    p.set_opacity(Entrance::new(launch, 0).label);
+                    for (offset, blur, alpha) in [(6, 20, 30), (1, 4, 18)] {
+                        p.add(
+                            epaint::Shadow {
+                                offset: [0, offset],
+                                blur,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(60, 40, 10, alpha),
+                            }
+                            .as_shape(place, 20),
+                        );
+                    }
+                    p.rect_filled(place, 20, Color32::from_rgb(240, 230, 212));
+                    if glow > 0. || press > 0. {
+                        p.rect_filled(
+                            place,
+                            20,
+                            Color32::from_rgba_unmultiplied(
+                                103,
+                                65,
+                                33,
+                                (16. * glow + 30. * press).round() as u8,
+                            ),
+                        );
+                    }
+                    if open > 0. {
+                        p.with_clip_rect(place).galley(
+                            pos2(place.left() + 40., place.center().y - label.size().y / 2.),
+                            label,
+                            ink,
+                        );
+                    }
+                    let middle = pos2(place.left() + 20., place.center().y + 1.7);
+                    let level = 8.8 - 10. * full;
+                    let slosh = 0.35 * full + 5. * full * (1. - full);
+                    let mut drink = Mesh::default();
+                    let mut surface = vec![];
+                    for n in 0..=16 {
+                        let x = -8.5 + n as f32 * 0.8375;
+                        let bend = ((x + 1.8).abs() - 2.9).max(0.);
+                        let low = 5.2 + (3.8f32 * 3.8 - bend * bend).max(0.).sqrt();
+                        let high = (level + slosh * (x * 0.55 + self.steam * 2.).sin()).min(low);
+                        surface.push(middle + vec2(x, high));
+                        drink.colored_vertex(middle + vec2(x, high), brown);
+                        drink.colored_vertex(middle + vec2(x, low), brown);
+                        if n > 0 {
+                            drink.add_triangle(2 * n - 2, 2 * n - 1, 2 * n);
+                            drink.add_triangle(2 * n - 1, 2 * n, 2 * n + 1);
+                        }
+                    }
+                    if full > 0. {
+                        p.add(drink);
+                        p.add(Shape::line(surface, Stroke::new(1f32, brown)));
+                    }
+                    let mut mug = vec![middle + vec2(-8.7, -3.4)];
+                    for (x, from) in [(-4.7, 2.), (1.1, 1.)] {
+                        for n in 0..=6 {
+                            let turn = (from - n as f32 / 6.) * std::f32::consts::FRAC_PI_2;
+                            mug.push(middle + vec2(x, 5.2) + Vec2::angled(turn) * 4.);
+                        }
+                    }
+                    mug.push(middle + vec2(5.1, -3.4));
+                    p.add(Shape::closed_line(mug, Stroke::new(1.7f32, ink)));
+                    let grip = (0..=12)
+                        .map(|n| {
+                            let turn = n as f32 / 12. * std::f32::consts::PI;
+                            middle + vec2(5.1 + 4.4 * turn.sin(), 2.1 - 3.5 * turn.cos())
+                        })
+                        .collect();
+                    p.add(Shape::line(grip, Stroke::new(1.7f32, ink)));
+                    for (n, x) in [-4.7f32, 1.1].into_iter().enumerate() {
+                        let wisp = (0..=12)
+                            .map(|step| {
+                                let rise = step as f32 / 12.;
+                                let sway = rise * 4.6 - self.steam + n as f32 * 1.9;
+                                middle + vec2(x + sway.sin() * 1.3, -6.2 - rise * 6.4)
+                            })
+                            .collect();
+                        let weight = 0.45 + 0.45 * full;
+                        p.add(Shape::line(
+                            wisp,
+                            epaint::PathStroke::new_uv(1.5f32, move |area, at| {
+                                let rise = (area.bottom() - at.y) / area.height();
+                                ink.gamma_multiply(weight * (1. - rise * rise).clamp(0., 1.))
+                            }),
+                        ));
+                    }
+                    if full > 0. && animate {
+                        self.steam = (self.steam + span * 4. * full) % (100. * std::f32::consts::TAU);
+                        ctx.request_repaint();
+                    } else if warm {
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    }
+                    if tap(area) && self.treating && live && !again && !warm {
+                        ctx.open_url(OpenUrl::new_tab("https://ko-fi.com/switch336024"));
+                        self.treated = Some(now);
+                        ctx.request_repaint();
+                    }
+                };
                 if lib.books.is_empty() {
                     let middle = pos2(view.center().x - 8., view.center().y - 70.);
                     let p = ui.painter();
@@ -3877,6 +4027,7 @@ impl eframe::App for App {
                         FontId::proportional(14.),
                         dust,
                     );
+                    coffee(ui, false);
                     return;
                 }
                 let room = (view.width() - 14.).floor().max(204.);
@@ -3885,8 +4036,10 @@ impl eframe::App for App {
                 let count = lib.books.len();
                 let wide = lib.books[0].progress.is_some();
                 let skip = usize::from(wide);
+                let under = count - skip >= cols;
                 let content = if wide { 232. } else { 0. }
-                    + (count - skip).div_ceil(cols) as f32 * 338.;
+                    + (count - skip).div_ceil(cols) as f32 * 338.
+                    + if under { 40. } else { 0. };
                 let most = (content - view.height()).max(0.);
                 let spot = |index: usize| -> Rect {
                     if wide && index == 0 {
@@ -4116,8 +4269,11 @@ impl eframe::App for App {
                         Color32::from_rgb(205, 190, 164),
                     );
                 }
-                let pointer = hover
-                    .filter(|p| active && !menu && view.contains(*p) && edge_zone.is_none());
+                let clear = edge_zone.is_none()
+                    && !hover.is_some_and(|p| saucer.contains(p))
+                    && !(released.is_some() && self.treating);
+                let pointer =
+                    hover.filter(|p| active && !menu && view.contains(*p) && clear);
                 let held = ctx.input(|i| i.pointer.primary_down());
                 let mut highlighted = None;
                 let mut finish = None;
@@ -4184,7 +4340,7 @@ impl eframe::App for App {
                     if item.bottom() < view.top() - 8. || item.top() > view.bottom() + 8. {
                         continue;
                     }
-                    let clickable = active && !menu && editing.is_none() && edge_zone.is_none();
+                    let clickable = active && !menu && editing.is_none() && clear;
                     visible.push(book.id);
                     let large = wide && index == 0;
                     let panel =
@@ -4926,7 +5082,7 @@ impl eframe::App for App {
                             && active
                             && !menu
                             && !again
-                            && edge_zone.is_none()
+                            && clear
                             && released.is_some_and(|p| view.contains(p))
                         {
                             reflect = Some((book.id, passage.start));
@@ -5072,6 +5228,7 @@ impl eframe::App for App {
                         Color32::from_rgba_unmultiplied(58, 47, 37, if over { 150 } else { 90 }),
                     );
                 }
+                coffee(ui, under && most > 0.);
                 self.covers.retain(|k, _| visible.contains(k));
             });
 
