@@ -1832,6 +1832,349 @@ fn garden_grows_once_per_local_day_without_decay() {
 }
 
 #[test]
+fn only_the_very_first_launch_opens_maximized() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("HoverLibrary");
+    let path = home.join("window.txt");
+    let usual = vec2(1180., 800.);
+    let own = vec2(900., 700.);
+    for _ in 0..2 {
+        let start = Placement::new(&home, None, true);
+        assert_eq!((start.mode, start.size), ("zoomed", usual));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "zoomed 1180 800");
+    }
+    for (saved, mode, size) in [
+        ("normal 900 700", "normal", own),
+        ("zoomed 900 700", "zoomed", own),
+        ("full 900 700", "full", own),
+        ("full-zoomed 900 700", "full-zoomed", own),
+        ("normal 159.1875 27.1875", "normal", usual),
+        ("normal NaN inf", "normal", vec2(1180., 3000.)),
+        ("normal 99999 -5", "normal", vec2(5000., 800.)),
+        ("normal ", "normal", usual),
+    ] {
+        fs::write(&path, saved).unwrap();
+        for first in [true, false] {
+            let start = Placement::new(&home, None, first);
+            assert_eq!((start.mode, start.size), (mode, size), "{saved}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+    let shelf = tempdir().unwrap();
+    let lib = Library::open(&home, shelf.path(), None, false).unwrap();
+    for (state, mode, size) in [
+        (vec![], "normal", usual),
+        (vec![("mode", "zoomed")], "zoomed", usual),
+        (
+            vec![
+                ("mode", "normal"),
+                ("rust_width", "900.0"),
+                ("rust_height", "700.0"),
+            ],
+            "normal",
+            own,
+        ),
+        (vec![("mode", "full")], "full", own),
+        (
+            vec![
+                ("mode", "normal"),
+                ("rust_width", "159.1875"),
+                ("rust_height", "27.1875"),
+            ],
+            "normal",
+            usual,
+        ),
+    ] {
+        for (key, value) in state {
+            lib.db
+                .execute("REPLACE INTO state VALUES(?,?)", [key, value])
+                .unwrap();
+        }
+        for damaged in [None, Some(""), Some("zoomed"), Some("damaged 900 700")] {
+            let _ = fs::remove_file(&path);
+            if let Some(text) = damaged {
+                fs::write(&path, text).unwrap();
+            }
+            let start = Placement::new(&home, Some(&lib), false);
+            assert_eq!((start.mode, start.size), (mode, size), "{damaged:?}");
+            let text = format!("{mode} {} {}", size.x, size.y);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+}
+
+#[test]
+fn a_missing_library_never_costs_the_saved_window() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let shelf = tempdir().unwrap();
+    let path = home.path().join("window.txt");
+    let lib = Library::open(home.path(), shelf.path(), None, false).unwrap();
+    lib.db
+        .execute("REPLACE INTO state VALUES('mode','zoomed')", [])
+        .unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        None,
+        Appearance::default(),
+        Dialog::Folder,
+        String::new(),
+    );
+    app.placement = Placement::new(home.path(), None, false);
+    assert_eq!(app.placement.mode, "normal");
+    app.on_exit(None);
+    assert!(!path.exists());
+    let start = Placement::new(home.path(), Some(&lib), false);
+    assert_eq!(start.mode, "zoomed");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "zoomed 1180 800");
+}
+
+#[test]
+fn full_screen_returns_after_a_restart_and_leaves_to_the_same_window() {
+    use eframe::App as _;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Display", "Strong", "SemiBold", "Medium", "Icons"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut native = eframe::Frame::_new_kittest();
+    let own = (false, vec2(900., 700.));
+    let late = (false, vec2(2048., 1152.));
+    let whole = (true, vec2(2048., 1152.));
+    for (window, covered, zoomed) in [
+        ("normal 900 700", "full 900 700", false),
+        ("zoomed 900 700", "full-zoomed 900 700", true),
+    ] {
+        if cfg!(target_os = "macos") && zoomed {
+            continue;
+        }
+        let home = tempdir().unwrap();
+        let path = home.path().join("window.txt");
+        fs::write(&path, window).unwrap();
+        for (start, frames) in [
+            (window, &[own, own, whole, whole][..]),
+            (covered, &[own, whole, whole, late, own]),
+            (window, &[own, own, whole, late, own]),
+            (window, &[own]),
+        ] {
+            assert_eq!(fs::read_to_string(&path).unwrap(), start);
+            let mut app = App::new(
+                home.path().into(),
+                None,
+                Appearance::default(),
+                Dialog::Folder,
+                String::new(),
+            );
+            app.placement = Placement::new(home.path(), None, false);
+            app.updates = Some(UpdateCheck {
+                available: None,
+                failed: None,
+            });
+            for (step, (full, size)) in frames.iter().copied().enumerate() {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    focused: true,
+                    ..Default::default()
+                };
+                let view = input.viewports.entry(ViewportId::ROOT).or_default();
+                view.maximized = Some(zoomed);
+                view.fullscreen = Some(full);
+                let out = ctx.run(input, |ctx| app.update(ctx, &mut native));
+                let commands = &out.viewport_output[&ViewportId::ROOT].commands;
+                assert_eq!(
+                    commands.contains(&ViewportCommand::Fullscreen(true)),
+                    cfg!(windows) && step == 0 && start == covered,
+                    "{start} {step}"
+                );
+                assert_eq!(
+                    commands.contains(&ViewportCommand::Maximized(true)),
+                    cfg!(target_os = "linux") && step == 0 && zoomed,
+                    "{start} {step}"
+                );
+                let expected = match (step, full) {
+                    (0, _) => start,
+                    (_, true) => covered,
+                    _ => window,
+                };
+                let text = fs::read_to_string(&path).unwrap();
+                assert_eq!(text, expected, "{start} {step}");
+                app.placement.at -= Duration::from_secs(1);
+            }
+            app.on_exit(None);
+        }
+    }
+}
+
+#[test]
+fn a_new_window_size_is_saved_even_when_nothing_else_moves() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let path = home.path().join("window.txt");
+    fs::write(&path, "normal 900 700").unwrap();
+    let mut app = App::new(
+        home.path().into(),
+        None,
+        Appearance::default(),
+        Dialog::Folder,
+        String::new(),
+    );
+    app.placement = Placement::new(home.path(), None, false);
+    app.launch = Entrance::DURATION;
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Display", "Strong", "SemiBold", "Medium", "Icons"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut native = eframe::Frame::_new_kittest();
+    let start = Instant::now();
+    for (size, saved) in [
+        (vec2(900., 700.), "normal 900 700"),
+        (vec2(1000., 750.), "normal 1000 750"),
+    ] {
+        let began = Instant::now();
+        loop {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(start.elapsed().as_secs_f64()),
+                focused: true,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut native));
+            let rest = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+            if rest > Duration::from_secs(1) {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(30), "{rest:?}");
+            std::thread::sleep(rest);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    }
+}
+
+#[test]
+fn window_reopens_the_way_it_was_left_on_every_way_out() {
+    use eframe::App as _;
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Display", "Strong", "SemiBold", "Medium", "Icons"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut frame = eframe::Frame::_new_kittest();
+    let [tiny, own, large] = [
+        vec2(159.1875, 27.1875),
+        vec2(900., 700.),
+        vec2(2048., 1104.),
+    ];
+    for (before, [maximized, minimized, full], size, shutdown, closed) in [
+        ("zoomed 1180 800", [true, false, false], large, None, None),
+        ("zoomed 1180 800", [false, true, false], tiny, None, None),
+        ("normal 1000 750", [false, true, false], tiny, None, None),
+        ("full 1000 750", [false, true, true], tiny, None, None),
+        (
+            "zoomed 1180 800",
+            [false, false, false],
+            own,
+            Some("normal 1180 800"),
+            Some("normal 900 700"),
+        ),
+        (
+            "normal 1000 750",
+            [false, false, false],
+            own,
+            None,
+            Some("normal 900 700"),
+        ),
+        (
+            "normal 1000 750",
+            [true, false, false],
+            large,
+            Some("zoomed 1000 750"),
+            Some("zoomed 1000 750"),
+        ),
+        (
+            "normal 1000 750",
+            [false, false, true],
+            large,
+            Some("full 1000 750"),
+            Some("full 1000 750"),
+        ),
+    ] {
+        if cfg!(target_os = "macos") && (maximized || minimized) {
+            continue;
+        }
+        for (rested, shelf) in [
+            (false, None),
+            (true, None),
+            (false, Some(tempdir().unwrap())),
+            (true, Some(tempdir().unwrap())),
+        ] {
+            let home = tempdir().unwrap();
+            let path = home.path().join("window.txt");
+            fs::write(&path, before).unwrap();
+            let lib = shelf
+                .as_ref()
+                .map(|dir| Library::open(home.path(), dir.path(), None, false).unwrap());
+            let dialog = if lib.is_some() {
+                Dialog::None
+            } else {
+                Dialog::Folder
+            };
+            let placement = Placement::new(home.path(), lib.as_ref(), lib.is_none());
+            let mut app = App::new(
+                home.path().into(),
+                lib,
+                Appearance::default(),
+                dialog,
+                String::new(),
+            );
+            app.placement = placement;
+            app.placement.starting = false;
+            app.updates = Some(UpdateCheck {
+                available: None,
+                failed: None,
+            });
+            for step in 0..if rested { 3 } else { 1 } {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    focused: true,
+                    ..Default::default()
+                };
+                let window = input.viewports.entry(ViewportId::ROOT).or_default();
+                window.maximized = Some(maximized);
+                window.minimized = Some(minimized);
+                window.fullscreen = Some(full);
+                if step == 2 {
+                    window.events.push(ViewportEvent::Close);
+                }
+                let _ = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+                let expected = if step == 0 { shutdown } else { closed };
+                let text = fs::read_to_string(&path).unwrap();
+                assert_eq!(text, expected.unwrap_or(before), "{size:?} {step}");
+                app.placement.at -= Duration::from_secs(1);
+            }
+            app.on_exit(None);
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text, closed.unwrap_or(before), "{before} {size:?}");
+            let next = Placement::new(home.path(), None, true);
+            assert_eq!(
+                format!("{} {} {}", next.mode, next.size.x, next.size.y),
+                text
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "set HOVERLIBRARY_TRIAL to a build made with --features isolated"]
 fn trial_starts_imports_scrolls_and_restarts() {
     use std::{
@@ -1953,6 +2296,12 @@ fn trial_starts_imports_scrolls_and_restarts() {
             }
             zip.finish().unwrap();
             fs::write(home.join("probe"), "0").unwrap();
+            if cfg!(unix) {
+                let path = home.join("window.txt");
+                let text = fs::read_to_string(&path).unwrap();
+                println!("Window after the first launch: {text}");
+                fs::write(path, "normal 1180 800").unwrap();
+            }
         }
         if phase == "shelf" {
             fs::rename(home.join("trial.fb2"), home.join("original.fb2")).unwrap();
@@ -2273,12 +2622,38 @@ fn trial_starts_imports_scrolls_and_restarts() {
                 assert!(second.wait().unwrap().success());
                 assert!(app.try_wait().unwrap().is_none());
                 assert!(!home.join("library.txt").exists());
+                #[cfg(windows)]
+                for (command, zoomed, saved) in [
+                    (SC_MINIMIZE, true, "zoomed 1180 800"),
+                    (SC_RESTORE, false, "normal 1180 800"),
+                ] {
+                    let title = w!("HoverLibrary Rust Trial");
+                    let window = unsafe { FindWindowW(ptr::null(), title) };
+                    assert!(
+                        !window.is_null() && unsafe { IsZoomed(window) } != 0,
+                        "{saved}"
+                    );
+                    unsafe { PostMessageW(window, WM_SYSCOMMAND, command as usize, 0) };
+                    std::thread::sleep(Duration::from_millis(600));
+                    assert_eq!(unsafe { IsIconic(window) } != 0, zoomed);
+                    if zoomed {
+                        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+                        assert!(app.wait().unwrap().success());
+                        app = Command::new(&exe).arg(home).spawn().unwrap();
+                        std::thread::sleep(Duration::from_millis(1200));
+                    }
+                    let text = fs::read_to_string(home.join("window.txt")).unwrap();
+                    assert_eq!(text, saved);
+                    println!("Window after the first launch: {text}");
+                }
             }
             #[cfg(windows)]
             if phase == "shelf" {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F11;
                 unsafe {
                     SetProcessDPIAware();
-                    let window = FindWindowW(ptr::null(), w!("HoverLibrary Rust Trial"));
+                    let title = w!("HoverLibrary Rust Trial");
+                    let window = FindWindowW(ptr::null(), title);
                     let mut area = RECT::default();
                     assert!(!window.is_null() && GetWindowRect(window, &mut area) != 0);
                     let hits: Vec<_> = (0..180)
@@ -2289,6 +2664,46 @@ fn trial_starts_imports_scrolls_and_restarts() {
                         })
                         .collect();
                     assert!(hits.contains(&HTMAXBUTTON) && hits.contains(&HTMINBUTTON));
+                    let mut monitor = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    GetMonitorInfoW(
+                        MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST),
+                        &mut monitor,
+                    );
+                    let [own, work, whole] = [area, monitor.rcWork, monitor.rcMonitor]
+                        .map(|r| (r.right - r.left, r.bottom - r.top));
+                    for (step, message, value, size) in [
+                        ("Maximized", WM_SYSCOMMAND, SC_MAXIMIZE as usize, work),
+                        ("Full screen", WM_KEYDOWN, VK_F11 as usize, whole),
+                        ("Restarted", WM_CLOSE, 0, whole),
+                        ("Left", WM_KEYDOWN, VK_F11 as usize, work),
+                        ("Restored", WM_SYSCOMMAND, SC_RESTORE as usize, own),
+                    ] {
+                        let window = FindWindowW(ptr::null(), title);
+                        if message == WM_KEYDOWN {
+                            PostMessageW(window, message, value, 0x570001);
+                            PostMessageW(window, WM_KEYUP, value, 0xC0570001);
+                        } else {
+                            PostMessageW(window, message, value, 0);
+                        }
+                        if message == WM_CLOSE {
+                            assert!(app.wait().unwrap().success());
+                            app = Command::new(&exe).arg(home).spawn().unwrap();
+                            std::thread::sleep(Duration::from_millis(600));
+                        }
+                        std::thread::sleep(Duration::from_millis(600));
+                        let window = FindWindowW(ptr::null(), title);
+                        let mut client = RECT::default();
+                        assert!(!window.is_null() && GetClientRect(window, &mut client) != 0);
+                        let shown = (client.right, client.bottom);
+                        println!("{step}: {shown:?}");
+                        assert_eq!(shown, size, "{step}");
+                        assert_eq!(IsZoomed(window) != 0, step != "Restored", "{step}");
+                    }
+                    let text = fs::read_to_string(home.join("window.txt")).unwrap();
+                    assert!(text.starts_with("normal "), "{text}");
                 }
             }
         }));
@@ -6266,13 +6681,24 @@ fn coffee_button_opens_one_page_and_never_a_book() {
                 }
                 let (label, pages, area, books, rest) = frame(&mut app, 1., vec![]);
                 let what = format!("{count} {size:?} {place} {area:?}");
-                assert_eq!(area.max, size.to_pos2() - vec2(40., 24.), "{what}");
+                let corner = size.to_pos2() - vec2(40., 24.);
                 assert!(area.top() > 138. && pages.is_empty(), "{what}");
                 assert_eq!(label, area.width() > 100., "{what}");
-                assert!(label || area.size() == vec2(40., 40.), "{what}");
-                assert!(rest > Duration::from_secs(1), "{what}");
-                if label || place > 0. {
-                    assert!(!books.iter().any(|b| b.intersects(area)), "{what}");
+                assert!(label || place == 0., "{what}");
+                if label {
+                    let width = cafe::WIDTH.min(size.x - 232.);
+                    let scene = Rect::from_min_max(corner - vec2(width, cafe::HEIGHT), corner);
+                    assert_eq!(area.center().x, scene.center().x, "{what}");
+                    assert!(scene.contains_rect(area), "{what}");
+                    assert!(!books.iter().any(|b| b.intersects(scene)), "{what}");
+                    assert!(rest < Duration::from_millis(200), "{what}");
+                } else {
+                    assert_eq!(area.max, corner, "{what}");
+                    assert_eq!(area.size(), Vec2::splat(40.), "{what}");
+                    let wait = Instant::now();
+                    while frame(&mut app, 0.1, vec![]).4 < Duration::from_secs(1) {
+                        assert!(wait.elapsed() < Duration::from_secs(30), "{what}");
+                    }
                 }
                 folds.push((count, size.x, label));
             }
@@ -6285,10 +6711,13 @@ fn coffee_button_opens_one_page_and_never_a_book() {
             for _ in 0..8 {
                 frame(&mut app, 0.1, vec![]);
             }
-            let (label, _, wide, _, rest) = frame(&mut app, 0.1, vec![]);
-            assert!(label && wide.width() > 150. && rest < Duration::from_millis(100));
+            let (label, _, wide, _, _) = frame(&mut app, 0.1, vec![]);
+            assert!(label && wide.width() > 120.);
             let under = books.iter().find(|b| b.intersects(wide)).copied();
-            assert_eq!(under.is_some(), folded, "{count} {size:?}");
+            assert!(folded || under.is_none(), "{count} {size:?}");
+            if count == 16 && size.x == 1180. {
+                assert!(under.is_some());
+            }
             let at = under.map_or(center, |b| b.intersect(wide).center());
             for _ in 0..2 {
                 frame(&mut app, 0.5, vec![Event::PointerMoved(at)]);
@@ -6351,9 +6780,11 @@ fn coffee_button_opens_one_page_and_never_a_book() {
             for _ in 0..12 {
                 frame(&mut app, 0.1, vec![Event::PointerMoved(away)]);
             }
-            let wait = Instant::now();
-            while frame(&mut app, 0.1, vec![]).4 < Duration::from_secs(1) {
-                assert!(wait.elapsed() < Duration::from_secs(30), "{count} {size:?}");
+            if folded {
+                let wait = Instant::now();
+                while frame(&mut app, 0.1, vec![]).4 < Duration::from_secs(1) {
+                    assert!(wait.elapsed() < Duration::from_secs(30), "{count} {size:?}");
+                }
             }
         }
     }
@@ -6361,11 +6792,8 @@ fn coffee_button_opens_one_page_and_never_a_book() {
         let mut found = folds.iter().filter(|f| f.0 == count && f.1 == width);
         found.next().unwrap().2 && found.next().unwrap().2
     };
-    assert!(
-        [1180., 560., 2048.]
-            .into_iter()
-            .all(|w| shown(0, w) && shown(1, w))
-    );
+    assert!([1180., 560., 2048.].into_iter().all(|w| shown(0, w)));
+    assert!(shown(1, 1180.) && shown(1, 2048.) && !shown(1, 560.));
     assert!(shown(4, 1180.) && shown(4, 2048.) && !shown(4, 560.));
     assert!(!shown(16, 1180.) && !shown(16, 560.));
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -6374,6 +6802,458 @@ fn coffee_button_opens_one_page_and_never_a_book() {
     assert!(readme.find(button).unwrap() < readme.find("## Screenshots").unwrap());
     let picture = fs::read_to_string(root.join("docs/coffee.svg")).unwrap();
     assert!(picture.starts_with("<svg") && picture.contains("<title>Buy me a coffee</title>"));
+}
+
+#[test]
+fn coffee_conversations_and_outfits_rotate_across_launches() {
+    use conversations::CONVERSATIONS;
+    use std::collections::HashSet;
+    assert!(CONVERSATIONS.len() >= 120);
+    assert_eq!(
+        CONVERSATIONS.iter().collect::<HashSet<_>>().len(),
+        CONVERSATIONS.len()
+    );
+    for text in CONVERSATIONS.iter().flatten() {
+        assert!((1..=45).contains(&text.chars().count()), "{text}");
+    }
+    let home = tempdir().unwrap();
+    fs::write(home.path().join("cafe.txt"), "damaged").unwrap();
+    let mut clothes = [HashSet::new(), HashSet::new()];
+    let mut last = [Vec::new(), Vec::new()];
+    let mut stories = HashSet::new();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Medium", "SemiBold", "Strong"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    for visit in 0..=CONVERSATIONS.len() {
+        let mut state = cafe::Cafe::new(home.path());
+        state.draw = if visit < 5 { 0 } else { visit - 1 };
+        if visit == CONVERSATIONS.len() {
+            assert_eq!(state.story, 0);
+            break;
+        }
+        assert!(stories.insert(state.story));
+        let output = ctx.run(
+            RawInput {
+                time: Some(visit as f64),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    cafe::Coffee {
+                        state: &mut state,
+                        corner: pos2(520., 416.),
+                        folded: false,
+                        kazakh_day: false,
+                        animate: false,
+                        live: true,
+                    }
+                    .ui(ui);
+                });
+            },
+        );
+        let image = output
+            .textures_delta
+            .set
+            .iter()
+            .find_map(|(_, delta)| {
+                let ImageData::Color(image) = &delta.image;
+                (image.size == [180, 68]).then_some(image)
+            })
+            .unwrap();
+        for side in 0..2 {
+            let mut shirt = Vec::new();
+            for y in 31..45 {
+                for x in 12..29 {
+                    shirt.push(image[(if side == 0 { x } else { 179 - x }, y)]);
+                }
+            }
+            assert_ne!(last[side], shirt, "{side} {visit}");
+            clothes[side].insert(shirt.clone());
+            last[side] = shirt;
+        }
+    }
+    assert_eq!(clothes.map(|set| set.len()), [6, 6]);
+}
+
+#[test]
+fn kazakh_outfits_follow_the_local_calendar_even_across_midnight() {
+    use eframe::App as _;
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Medium", "SemiBold", "Strong", "Display", "Icons"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut native = eframe::Frame::_new_kittest();
+    let mut time = 0.;
+    let mut reference = None;
+    for year in [2026, 2028] {
+        let lib = Library::open(home.path(), root.path(), None, false).unwrap();
+        let mut app = App::new(
+            home.path().into(),
+            Some(lib),
+            Appearance::default(),
+            Dialog::None,
+            String::new(),
+        );
+        app.launch = Entrance::DURATION;
+        for (date, fixed) in [
+            ("03-20", false),
+            ("03-21", true),
+            ("03-22", true),
+            ("03-23", true),
+            ("03-24", false),
+            ("10-24", false),
+            ("10-25", true),
+            ("10-26", false),
+            ("12-15", false),
+            ("12-16", true),
+            ("12-17", true),
+            ("12-18", false),
+        ] {
+            let day = app
+                .lib
+                .as_ref()
+                .unwrap()
+                .db
+                .query_row(
+                    "SELECT unixepoch(?1)/86400",
+                    [format!("{year}-{date}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            app.day = (day, Some(Instant::now()));
+            for restart in [false, true] {
+                if restart || app.cafe.is_none() {
+                    let mut state = cafe::Cafe::new(home.path());
+                    state.draw = 0;
+                    state.story = 0;
+                    app.cafe = Some(state);
+                }
+                time += 1.;
+                let out = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                        time: Some(time),
+                        focused: false,
+                        ..Default::default()
+                    },
+                    |ctx| app.update(ctx, &mut native),
+                );
+                let outfits = app.cafe.as_ref().unwrap().outfits.unwrap();
+                assert_eq!(outfits == [5, 5], fixed, "{year}-{date} {restart}");
+                if fixed && restart {
+                    let image = out
+                        .textures_delta
+                        .set
+                        .iter()
+                        .find_map(|(_, delta)| {
+                            let ImageData::Color(image) = &delta.image;
+                            (image.size == [180, 68]).then_some(image)
+                        })
+                        .unwrap();
+                    assert_eq!(reference.get_or_insert_with(|| image.clone()), image);
+                    let gold = Color32::from_rgb(255, 221, 120);
+                    assert!((14..33).any(|x| image[(x, 7)] == gold));
+                    assert!((0..14).all(|y| (145..170).all(|x| image[(x, y)] != gold)));
+                    for mut columns in [14..33, 147..166] {
+                        assert!(columns.any(|x| image[(x, 38)] == gold));
+                    }
+                }
+            }
+        }
+        app.midnight = Some(UNIX_EPOCH);
+        time += 1.;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| app.update(ctx, &mut native),
+        );
+        let local: i64 = app
+            .lib
+            .as_ref()
+            .unwrap()
+            .db
+            .query_row(TODAY, [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(app.day.0, local);
+        assert!(app.midnight.unwrap() > SystemTime::now());
+    }
+}
+
+#[test]
+fn a_skipped_midnight_never_keeps_the_library_busy() {
+    use eframe::App as _;
+    use rusqlite::ffi;
+    unsafe extern "C" fn past(
+        call: *mut ffi::sqlite3_context,
+        _: std::ffi::c_int,
+        _: *mut *mut ffi::sqlite3_value,
+    ) {
+        unsafe { ffi::sqlite3_result_int64(call, 1_750_000_000) };
+    }
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let lib = Library::open(home.path(), root.path(), None, false).unwrap();
+    let code = unsafe {
+        ffi::sqlite3_create_function_v2(
+            lib.db.handle(),
+            c"unixepoch".as_ptr(),
+            -1,
+            ffi::SQLITE_UTF8,
+            std::ptr::null_mut(),
+            Some(past),
+            None,
+            None,
+            None,
+        )
+    };
+    assert_eq!(code, ffi::SQLITE_OK);
+    let mut app = App::new(
+        home.path().into(),
+        Some(lib),
+        Appearance::default(),
+        Dialog::None,
+        String::new(),
+    );
+    app.launch = Entrance::DURATION;
+    app.garden = Some(Garden {
+        days: 1,
+        growing: false,
+        elapsed: 4.,
+    });
+    app.updates = Some(UpdateCheck {
+        available: None,
+        failed: None,
+    });
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    for name in ["Medium", "SemiBold", "Strong", "Display", "Icons"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut native = eframe::Frame::_new_kittest();
+    let mut rest = Duration::ZERO;
+    for step in 0..60 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+            time: Some(f64::from(step)),
+            focused: false,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.update(ctx, &mut native));
+        rest = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+    }
+    assert!(app.midnight.unwrap() < SystemTime::now());
+    assert!(rest > Duration::from_millis(500), "{rest:?}");
+    assert!(rest <= Duration::from_secs(1), "{rest:?}");
+}
+
+#[test]
+fn coffee_friends_take_turns_talking_drinking_and_cheering() {
+    use conversations::CONVERSATIONS;
+    let home = tempdir().unwrap();
+    let ctx = Context::default();
+    let mut state = cafe::Cafe::new(home.path());
+    state.draw = 0;
+    let mut fonts = FontDefinitions::default();
+    for name in ["Medium", "SemiBold", "Strong"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let id = Id::new("coffee");
+    let mut time = 0.;
+    let mut image = Arc::new(ColorImage::filled([180, 68], Color32::TRANSPARENT));
+    let mut frame = |state: &mut cafe::Cafe, seconds: f64, animate: bool, events: Vec<Event>| {
+        time += seconds;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 440.))),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    cafe::Coffee {
+                        state,
+                        corner: pos2(520., 416.),
+                        folded: false,
+                        kazakh_day: false,
+                        animate,
+                        live: true,
+                    }
+                    .ui(ui);
+                });
+            },
+        );
+        for (_, delta) in out.textures_delta.set {
+            let ImageData::Color(pixels) = delta.image;
+            if pixels.size == [180, 68] {
+                assert_eq!(delta.options, TextureOptions::NEAREST);
+                image = pixels;
+            }
+        }
+        let cups = [32..51, 129..148].map(|columns| {
+            (0..68)
+                .find(|&y| {
+                    columns
+                        .clone()
+                        .any(|x| image[(x, y)] == Color32::from_rgb(223, 84, 65))
+                })
+                .unwrap()
+        });
+        let text = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() != "Buy me a coffee" => Some(t.galley.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (
+            text,
+            cups,
+            image.clone(),
+            out.viewport_output[&ViewportId::ROOT].repaint_delay,
+        )
+    };
+    let (first, resting, before, _) = frame(&mut state, 0., true, vec![]);
+    assert_eq!(first[0].text(), CONVERSATIONS[0][0]);
+    assert_eq!(resting[0], resting[1]);
+    let heads = [0..50, 130..180].map(|columns| {
+        let mut bounds = Rect::NOTHING;
+        for y in 0..23 {
+            for x in columns.clone() {
+                if before[(x, y)].a() > 0 {
+                    bounds.extend_with(pos2(x as f32, y as f32));
+                }
+            }
+        }
+        bounds
+    });
+    assert!(
+        (heads[0].width() - heads[1].width()).abs() <= 1.,
+        "{heads:?}"
+    );
+    assert!((heads[0].top() - heads[1].top()).abs() <= 1., "{heads:?}");
+    let hair = Color32::from_rgb(48, 40, 54);
+    assert!((140..174).any(|x| before[(x, 10)] == hair && before[(x, 32)] == hair));
+    assert!((145..160).any(|x| before[(x, 25)] == Color32::from_rgb(173, 67, 67)));
+    let (typing, _, talking, _) = frame(&mut state, 0.75, true, vec![]);
+    assert_eq!(first[0].size(), typing[0].size());
+    let revealed = typing[0]
+        .job
+        .sections
+        .iter()
+        .filter(|s| s.format.color.a() != 0)
+        .count();
+    assert!((5..=9).contains(&revealed), "{revealed}");
+    assert_ne!(before, talking);
+    let bubble = ctx.read_response(id.with(0usize)).unwrap().rect;
+    for pressed in [true, false] {
+        frame(
+            &mut state,
+            0.03,
+            true,
+            vec![
+                Event::PointerMoved(bubble.center()),
+                Event::PointerButton {
+                    pos: bubble.center(),
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(state.paused);
+    let paused = state.elapsed;
+    for _ in 0..4 {
+        frame(&mut state, 10., true, vec![Event::PointerGone]);
+    }
+    assert_eq!(state.elapsed, paused);
+    let resume = bubble.right_bottom() - vec2(12., -4.);
+    for pressed in [true, false] {
+        frame(
+            &mut state,
+            0.03,
+            true,
+            vec![
+                Event::PointerMoved(resume),
+                Event::PointerButton {
+                    pos: resume,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(!state.paused);
+    for turn in 0..4 {
+        let typing = CONVERSATIONS[0][turn].chars().count() as f32 * 0.11;
+        state.elapsed = typing + 1.7;
+        let (text, cups, _, _) = frame(&mut state, 0.01, true, vec![Event::PointerGone]);
+        assert_eq!(state.turn, turn);
+        assert_eq!(text[turn % 2].text(), CONVERSATIONS[0][turn]);
+        if turn > 0 {
+            assert_eq!(text[1 - turn % 2].text(), CONVERSATIONS[0][turn - 1]);
+        }
+        assert_eq!(cups[turn % 2], resting[turn % 2]);
+        assert!(cups[1 - turn % 2] < resting[1 - turn % 2]);
+        state.elapsed = typing + 5.8;
+        frame(&mut state, 0.01, true, vec![]);
+        assert_eq!(state.turn, turn);
+        for _ in 0..12 {
+            frame(&mut state, 0.5, true, vec![]);
+            if state.turn != turn {
+                break;
+            }
+        }
+        assert_eq!(state.turn, (turn + 1) % 4);
+    }
+    assert_eq!(state.story, 1);
+    assert_eq!(cafe::Cafe::new(home.path()).story, 2);
+    let button = ctx.read_response(id).unwrap().rect.center();
+    for _ in 0..20 {
+        frame(&mut state, 0.05, true, vec![Event::PointerMoved(button)]);
+    }
+    let held = state.elapsed;
+    let (cheers, cups, _, _) = frame(&mut state, 0.2, true, vec![]);
+    assert_eq!(held, state.elapsed);
+    assert_eq!(cheers.iter().filter(|g| g.text() == "YAAAAAY!!").count(), 2);
+    assert!(cups.iter().all(|y| *y < 15));
+    let (whole, still, _, _) = frame(&mut state, 0.1, false, vec![Event::PointerGone]);
+    assert_eq!(still, resting);
+    assert!(
+        whole
+            .iter()
+            .all(|g| g.job.sections.iter().all(|s| s.format.color.a() == 255))
+    );
+    let wait = Instant::now();
+    let delay = loop {
+        let (_, _, _, delay) = frame(&mut state, 0.01, false, vec![]);
+        if delay > Duration::from_secs(5) {
+            break delay;
+        }
+        assert!(wait.elapsed() < Duration::from_secs(30));
+    };
+    assert!(delay < Duration::from_secs(15));
+    frame(&mut state, delay.as_secs_f64() + 0.05, false, vec![]);
+    assert_eq!(state.turn, 1);
 }
 
 #[test]

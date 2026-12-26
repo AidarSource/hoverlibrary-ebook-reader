@@ -1,4 +1,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod cafe;
+mod conversations;
 mod dictionary;
 mod import;
 mod library;
@@ -22,7 +24,7 @@ use std::{
         atomic::{AtomicU32, Ordering::Relaxed},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[cfg(windows)]
 use std::{
@@ -34,7 +36,9 @@ use update::UpdateCheck;
 use windows_sys::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::ScreenToClient,
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient,
+        },
         System::Threading::CreateMutexW,
         UI::{
             Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
@@ -103,6 +107,27 @@ unsafe extern "system" fn caption(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        if message == WM_NCCALCSIZE
+            && wparam != 0
+            && IsZoomed(hwnd) != 0
+            && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION != WS_CAPTION
+        {
+            let area = &*(lparam as *const RECT);
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(
+                MonitorFromRect(area, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            );
+            let whole = monitor.rcMonitor;
+            if (area.left, area.top) == (whole.left, whole.top)
+                && (area.right, area.bottom) == (whole.right, whole.bottom)
+            {
+                return 0;
+            }
+        }
         if message == WM_NCHITTEST && SNAP[3].load(Relaxed) == 1 {
             let mut point = POINT {
                 x: (lparam & 0xFFFF) as i16 as i32,
@@ -212,6 +237,64 @@ impl Garden {
     }
 }
 
+struct Placement {
+    mode: &'static str,
+    size: Vec2,
+    now: Vec2,
+    at: Instant,
+    starting: bool,
+}
+
+impl Placement {
+    const MODES: [&str; 4] = ["normal", "zoomed", "full", "full-zoomed"];
+
+    fn new(home: &std::path::Path, lib: Option<&Library>, first: bool) -> Self {
+        use std::io::Write;
+        let path = home.join("window.txt");
+        let saved = fs::read_to_string(&path).ok().filter(|text| {
+            text.split_once(' ')
+                .is_some_and(|(mode, _)| Self::MODES.contains(&mode))
+        });
+        let missing = saved.is_none();
+        let text = saved
+            .or_else(|| {
+                let query = "SELECT a.value||' '||coalesce(b.value,1180)||' '||coalesce(c.value,800) FROM state a LEFT JOIN state b ON b.key='rust_width' LEFT JOIN state c ON c.key='rust_height' WHERE a.key='mode'";
+                lib?.db.query_row(query, [], |r| r.get(0)).ok()
+            })
+            .unwrap_or_else(|| if first { "zoomed" } else { "normal" }.into());
+        let mut parts = text.split_whitespace();
+        let word = parts.next().unwrap_or_default();
+        let mode = Self::MODES
+            .into_iter()
+            .find(|mode| *mode == word)
+            .unwrap_or("normal");
+        let [width, height] =
+            [(1180., 490., 5000.), (800., 380., 3000.)].map(|(usual, low, high)| {
+                parts
+                    .next()
+                    .and_then(|side| side.parse::<f32>().ok())
+                    .filter(|side| *side >= low)
+                    .unwrap_or(usual)
+                    .min(high)
+            });
+        if missing
+            && (first || lib.is_some())
+            && fs::create_dir_all(home).is_ok()
+            && let Ok(mut file) = tempfile::NamedTempFile::new_in(home)
+            && write!(file, "{mode} {width} {height}").is_ok()
+        {
+            let _ = file.persist(path);
+        }
+        Self {
+            mode,
+            size: vec2(width, height),
+            now: vec2(width, height),
+            at: Instant::now(),
+            starting: true,
+        }
+    }
+}
+
 struct Entrance {
     offset: f32,
     cover: f32,
@@ -315,10 +398,12 @@ impl Notebook {
 
 struct App {
     launch: f32,
+    placement: Placement,
     garden: Option<Garden>,
     notebook: Option<Notebook>,
     note: Option<Note>,
     day: (i64, Option<Instant>),
+    midnight: Option<SystemTime>,
     marked: Option<i64>,
     met: i64,
     later: Vec<Event>,
@@ -344,7 +429,7 @@ struct App {
     lift_at: Option<Instant>,
     treated: Option<Instant>,
     treating: bool,
-    steam: f32,
+    cafe: Option<cafe::Cafe>,
     fade: Vec<epaint::ClippedShape>,
     shown: HashMap<LayerId, (Vec<epaint::ClippedShape>, Instant)>,
     dismissal: Option<(Vec<epaint::ClippedShape>, Instant)>,
@@ -381,10 +466,18 @@ impl App {
     ) -> Self {
         Self {
             launch: 0.,
+            placement: Placement {
+                mode: "normal",
+                size: vec2(1180., 800.),
+                now: vec2(1180., 800.),
+                at: Instant::now(),
+                starting: false,
+            },
             garden: None,
             notebook: None,
             note: None,
             day: (0, None),
+            midnight: None,
             marked: None,
             met: 0,
             later: vec![],
@@ -410,7 +503,7 @@ impl App {
             lift_at: None,
             treated: None,
             treating: false,
-            steam: 0.,
+            cafe: None,
             fade: vec![],
             textures: vec![],
             start: Instant::now(),
@@ -591,6 +684,7 @@ fn main() -> anyhow::Result<()> {
     if home.join("trial.fb2").exists() {
         folder = Some(home.join("library"));
     }
+    let first = folder.is_none() && !home.join("library.txt").exists();
     let lib = folder.take().and_then(|p| {
         match Library::open(&home, &p, None, home.join("library.txt").is_file()) {
             Ok(lib) => Some(lib),
@@ -612,27 +706,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         Dialog::None
     };
-    let state = |key: &str| {
-        lib.as_ref()
-            .and_then(|l| {
-                l.db.query_row(
-                    "SELECT CAST(value AS TEXT) FROM state WHERE key=?",
-                    [key],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok()
-            })
-            .unwrap_or_default()
-    };
-    let mode = state("mode");
-    let width = state("rust_width")
-        .parse::<f32>()
-        .unwrap_or(1180.)
-        .clamp(490., 5000.);
-    let height = state("rust_height")
-        .parse::<f32>()
-        .unwrap_or(800.)
-        .clamp(380., 3000.);
+    let placement = Placement::new(&home, lib.as_ref(), first);
     let title = if cfg!(feature = "isolated") {
         "HoverLibrary Rust Trial"
     } else {
@@ -640,11 +714,11 @@ fn main() -> anyhow::Result<()> {
     };
     let mut viewport = ViewportBuilder::default()
         .with_title(title)
-        .with_inner_size([width, height])
+        .with_inner_size(placement.size)
         .with_min_inner_size([560., 440.])
         .with_decorations(cfg!(target_os = "macos"))
-        .with_maximized(mode == "zoomed")
-        .with_fullscreen(mode == "full");
+        .with_maximized(placement.mode.ends_with("zoomed"))
+        .with_fullscreen(!cfg!(windows) && placement.mode.starts_with("full"));
     #[cfg(target_os = "macos")]
     {
         viewport = viewport
@@ -789,6 +863,7 @@ fn main() -> anyhow::Result<()> {
                 fonts.families.insert(FontFamily::Name(key.into()), family);
             }
             let mut app = App::new(home, lib, look, dialog, error);
+            app.placement = placement;
             app.system_icons = fonts.font_data.contains_key("Icons");
             ctx.set_fonts(fonts);
             ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -828,6 +903,18 @@ fn main() -> anyhow::Result<()> {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        use std::io::Write;
+        if self.placement.mode == "normal" {
+            self.placement.size = self.placement.now;
+        }
+        let Placement { mode, size, .. } = self.placement;
+        let path = self.home.join("window.txt");
+        if (self.lib.is_some() || path.exists())
+            && let Ok(mut file) = tempfile::NamedTempFile::new_in(&self.home)
+            && write!(file, "{mode} {} {}", size.x, size.y).is_ok()
+        {
+            let _ = file.persist(path);
+        }
         let Some(lib) = &mut self.lib else { return };
         if let Some(reader) = &mut self.reader {
             let _ = reader.save(lib);
@@ -1068,15 +1155,23 @@ impl eframe::App for App {
         let screen = ctx.screen_rect();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         #[cfg(not(target_os = "macos"))]
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let (maximized, minimized) = ctx.input(|i| {
+            let window = i.viewport();
+            (
+                window.maximized.unwrap_or(false),
+                window.minimized.unwrap_or(false),
+            )
+        });
         #[cfg(target_os = "macos")]
-        let maximized = if let Ok(handle) = frame.window_handle()
+        let (maximized, minimized) = if let Ok(handle) = frame.window_handle()
             && let RawWindowHandle::AppKit(handle) = handle.as_raw()
         {
             let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
-            view.window().is_some_and(|w| w.isZoomed())
+            view.window().map_or((false, false), |w| {
+                (!full && w.isZoomed(), w.isMiniaturized())
+            })
         } else {
-            false
+            (false, false)
         };
         let focused = ctx.input(|i| i.focused);
         let span = self.tick.elapsed().as_secs_f32().clamp(0.001, 0.04);
@@ -1349,30 +1444,52 @@ impl eframe::App for App {
         if active && leaves || calm && ctx.input(|i| i.key_pressed(Key::F11)) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
-        if closing && let Some(lib) = &mut self.lib {
-            let mode = if full {
+        if std::mem::take(&mut self.placement.starting) {
+            if cfg!(target_os = "linux") && self.placement.mode.ends_with("zoomed") {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            if cfg!(windows) && self.placement.mode.starts_with("full") {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            }
+        } else if !minimized {
+            use std::io::Write;
+            let mode = if full && (maximized || self.placement.mode.ends_with("zoomed")) {
+                "full-zoomed"
+            } else if full {
                 "full"
             } else if maximized {
                 "zoomed"
             } else {
                 "normal"
             };
-            let _ = lib
-                .db
-                .execute("REPLACE INTO state VALUES('mode',?)", [mode]);
-            if mode == "normal" {
-                let _ = lib.db.execute(
-                    "REPLACE INTO state VALUES('rust_width',?),('rust_height',?)",
-                    [screen.width(), screen.height()],
-                );
-            }
-            if let Some(r) = &mut self.reader
-                && let Err(e) = r.save(lib)
+            let now = screen.size();
+            if std::mem::replace(&mut self.placement.now, now) != now || self.placement.mode != mode
             {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.dialog = Dialog::Leave(true);
-                self.error = format!("{e:#}");
+                self.placement.at = Instant::now();
             }
+            let changed = mode == "normal" && now != self.placement.size;
+            let resized = changed && self.placement.at.elapsed() > Duration::from_millis(500);
+            if resized {
+                self.placement.size = now;
+            } else if changed {
+                ctx.request_repaint_after(Duration::from_millis(510));
+            }
+            let size = self.placement.size;
+            if (std::mem::replace(&mut self.placement.mode, mode) != mode || resized)
+                && let Ok(mut file) = tempfile::NamedTempFile::new_in(&self.home)
+                && write!(file, "{mode} {} {}", size.x, size.y).is_ok()
+            {
+                let _ = file.persist(self.home.join("window.txt"));
+            }
+        }
+        if closing
+            && let Some(lib) = &mut self.lib
+            && let Some(r) = &mut self.reader
+            && let Err(e) = r.save(lib)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.dialog = Dialog::Leave(true);
+            self.error = format!("{e:#}");
         }
         let [r, g, b] = self.look.paper;
         let fill = if self.reader.is_some() {
@@ -1401,31 +1518,43 @@ impl eframe::App for App {
                 self.checking = None;
             }
         }
-        if self
+        if (self
             .day
             .1
             .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+            || self.midnight.is_some_and(|at| at <= SystemTime::now()))
             && let Some(lib) = &self.lib
         {
-            let today = lib.db.query_row(TODAY, [], |r| r.get(0));
-            self.day = (today.unwrap_or(self.day.0), Some(Instant::now()));
+            let query =
+                format!("{TODAY}, unixepoch('now','localtime','start of day','+1 day','utc')");
+            let result = lib
+                .db
+                .query_row(&query, [], |r| Ok((r.get(0)?, r.get::<_, u64>(1)?)));
+            self.midnight = match result {
+                Ok((today, seconds)) => {
+                    self.day.0 = today;
+                    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+                }
+                Err(_) => None,
+            };
+            self.day.1 = Some(Instant::now());
         }
         let today = self.day.0;
+        let civil = |n: i64| {
+            let days = n + 719468;
+            let era = days.div_euclid(146097);
+            let doe = days.rem_euclid(146097);
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let part = (5 * doy + 2) / 153;
+            let month = if part < 10 { part + 3 } else { part - 9 };
+            (
+                era * 400 + yoe + i64::from(month <= 2),
+                month,
+                doy - (153 * part + 2) / 5 + 1,
+            )
+        };
         let date = move |day: i64| {
-            let civil = |n: i64| {
-                let days = n + 719468;
-                let era = days.div_euclid(146097);
-                let doe = days.rem_euclid(146097);
-                let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-                let part = (5 * doy + 2) / 153;
-                let month = if part < 10 { part + 3 } else { part - 9 };
-                (
-                    era * 400 + yoe + i64::from(month <= 2),
-                    month,
-                    doy - (153 * part + 2) / 5 + 1,
-                )
-            };
             let (year, month, number) = civil(day);
             let name = [
                 "January",
@@ -3834,146 +3963,34 @@ impl eframe::App for App {
                     self.treating = origin.is_some_and(|p| saucer.contains(p));
                 }
                 let launch = self.launch;
-                let mut coffee = |ui: &mut Ui, tight: bool| {
-                    let last = ctx.read_response(treat);
+                let (_, month, day) = civil(today);
+                if let Some(at) = self.midnight {
+                    ctx.request_repaint_after(at.duration_since(SystemTime::now()).unwrap_or(Duration::from_secs(1)));
+                }
+                let mut coffee = |ui: &mut Ui, folded: bool| {
+                    ui.set_opacity(Entrance::new(launch, 0).label);
                     let live = active && !menu && edge_zone.is_none();
-                    let over = live && last.as_ref().is_some_and(|r| r.hovered());
-                    let down = over && last.is_some_and(|r| r.is_pointer_button_down_on());
-                    let warm = self
-                        .treated
-                        .is_some_and(|at| now.duration_since(at).as_secs_f32() < 2.);
-                    let [open, glow, press, full] = [
-                        ("open", over || !tight, 0.24),
-                        ("glow", over, 0.12),
-                        ("press", down, 0.06),
-                        ("full", over || warm, 0.6),
-                    ]
-                    .map(|(name, on, time)| {
-                        ctx.animate_bool_with_time_and_easing(
-                            treat.with(name),
-                            on,
-                            if animate { time } else { 0. },
-                            emath::easing::cubic_out,
-                        )
-                    });
-                    let ink = Color32::from_rgb(116, 71, 44);
-                    let label = ui.painter().layout_no_wrap(
-                        "Buy me a coffee".into(),
-                        FontId::new(14., FontFamily::Name("SemiBold".into())),
-                        ink,
-                    );
-                    let corner = screen.max - vec2(40., 24.);
-                    let size = vec2(40. + (label.size().x + 18.) * open, 40.);
-                    let area = Rect::from_min_max(corner - size, corner);
-                    ui.interact(area, treat, Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Open ko-fi.com/switch336024 in your browser.");
-                    let place = Rect::from_center_size(
-                        area.center(),
-                        size * if animate { 1. - 0.035 * press } else { 1. },
-                    );
-                    let mut p = ui.painter().clone();
-                    p.set_opacity(Entrance::new(launch, 0).label);
-                    for (offset, blur, alpha) in [(6, 20, 30), (1, 4, 18)] {
-                        p.add(
-                            epaint::Shadow {
-                                offset: [0, offset],
-                                blur,
-                                spread: 0,
-                                color: Color32::from_rgba_unmultiplied(60, 40, 10, alpha),
-                            }
-                            .as_shape(place, 20),
-                        );
-                    }
-                    p.rect_filled(place, 20, Color32::from_rgb(240, 230, 212));
-                    if glow > 0. || press > 0. {
-                        p.rect_filled(
-                            place,
-                            20,
-                            Color32::from_rgba_unmultiplied(
-                                103,
-                                65,
-                                33,
-                                (16. * glow + 30. * press).round() as u8,
-                            ),
-                        );
-                    }
-                    if open > 0. {
-                        p.with_clip_rect(place).galley(
-                            pos2(place.left() + 40., place.center().y - label.size().y / 2.),
-                            label,
-                            ink,
-                        );
-                    }
-                    let middle = pos2(place.left() + 20., place.center().y + 1.7);
-                    let level = 8.8 - 10. * full;
-                    let slosh = 0.35 * full + 5. * full * (1. - full);
-                    let mut drink = Mesh::default();
-                    let mut surface = vec![];
-                    for n in 0..=16 {
-                        let x = -8.5 + n as f32 * 0.8375;
-                        let bend = ((x + 1.8).abs() - 2.9).max(0.);
-                        let low = 5.2 + (3.8f32 * 3.8 - bend * bend).max(0.).sqrt();
-                        let high = (level + slosh * (x * 0.55 + self.steam * 2.).sin()).min(low);
-                        surface.push(middle + vec2(x, high));
-                        drink.colored_vertex(middle + vec2(x, high), brown);
-                        drink.colored_vertex(middle + vec2(x, low), brown);
-                        if n > 0 {
-                            drink.add_triangle(2 * n - 2, 2 * n - 1, 2 * n);
-                            drink.add_triangle(2 * n - 1, 2 * n, 2 * n + 1);
-                        }
-                    }
-                    if full > 0. {
-                        p.add(drink);
-                        p.add(Shape::line(surface, Stroke::new(1f32, brown)));
-                    }
-                    let mut mug = vec![middle + vec2(-8.7, -3.4)];
-                    for (x, from) in [(-4.7, 2.), (1.1, 1.)] {
-                        for n in 0..=6 {
-                            let turn = (from - n as f32 / 6.) * std::f32::consts::FRAC_PI_2;
-                            mug.push(middle + vec2(x, 5.2) + Vec2::angled(turn) * 4.);
-                        }
-                    }
-                    mug.push(middle + vec2(5.1, -3.4));
-                    p.add(Shape::closed_line(mug, Stroke::new(1.7f32, ink)));
-                    let grip = (0..=12)
-                        .map(|n| {
-                            let turn = n as f32 / 12. * std::f32::consts::PI;
-                            middle + vec2(5.1 + 4.4 * turn.sin(), 2.1 - 3.5 * turn.cos())
-                        })
-                        .collect();
-                    p.add(Shape::line(grip, Stroke::new(1.7f32, ink)));
-                    for (n, x) in [-4.7f32, 1.1].into_iter().enumerate() {
-                        let wisp = (0..=12)
-                            .map(|step| {
-                                let rise = step as f32 / 12.;
-                                let sway = rise * 4.6 - self.steam + n as f32 * 1.9;
-                                middle + vec2(x + sway.sin() * 1.3, -6.2 - rise * 6.4)
-                            })
-                            .collect();
-                        let weight = 0.45 + 0.45 * full;
-                        p.add(Shape::line(
-                            wisp,
-                            epaint::PathStroke::new_uv(1.5f32, move |area, at| {
-                                let rise = (area.bottom() - at.y) / area.height();
-                                ink.gamma_multiply(weight * (1. - rise * rise).clamp(0., 1.))
-                            }),
-                        ));
-                    }
-                    if full > 0. && animate {
-                        self.steam = (self.steam + span * 4. * full) % (100. * std::f32::consts::TAU);
-                        ctx.request_repaint();
-                    } else if warm {
-                        ctx.request_repaint_after(Duration::from_millis(100));
-                    }
-                    if tap(area) && self.treating && live && !again && !warm {
+                    let button = cafe::Coffee {
+                        state: self.cafe.get_or_insert_with(|| cafe::Cafe::new(&self.home)),
+                        corner: screen.max - vec2(40., 24.),
+                        folded,
+                        animate,
+                        kazakh_day: matches!((month, day), (3, 21..=23) | (10, 25) | (12, 16 | 17)),
+                        live,
+                    }.ui(ui);
+                    let warm = self.treated.is_some_and(|at| now.duration_since(at).as_secs_f32() < 2.);
+                    if tap(button.rect) && self.treating && live && !again && !warm {
                         ctx.open_url(OpenUrl::new_tab("https://ko-fi.com/switch336024"));
                         self.treated = Some(now);
-                        ctx.request_repaint();
                     }
                 };
                 if lib.books.is_empty() {
-                    let middle = pos2(view.center().x - 8., view.center().y - 70.);
+                    let compact = view.height() < 656. && view.width() < 1300.;
+                    let middle = if compact {
+                        pos2((screen.center().x - 236.).max(96.), view.center().y - 70.)
+                    } else {
+                        pos2(view.center().x - 8., view.center().y - 70.)
+                    };
                     let p = ui.painter();
                     let stroke = Stroke::new(3.5f32, Color32::from_rgb(174, 156, 126));
                     for side in [-1f32, 1.] {
@@ -4023,7 +4040,7 @@ impl eframe::App for App {
                     p.text(
                         middle + vec2(0., 102.),
                         Align2::CENTER_CENTER,
-                        "Click Add Book, or drop EPUB and FB2 files here.",
+                        if compact { "Click Add Book, or drop\nEPUB and FB2 files here." } else { "Click Add Book, or drop EPUB and FB2 files here." },
                         FontId::proportional(14.),
                         dust,
                     );
@@ -4036,10 +4053,12 @@ impl eframe::App for App {
                 let count = lib.books.len();
                 let wide = lib.books[0].progress.is_some();
                 let skip = usize::from(wide);
-                let under = count - skip >= cols;
-                let content = if wide { 232. } else { 0. }
-                    + (count - skip).div_ceil(cols) as f32 * 338.
-                    + if under { 40. } else { 0. };
+                let first_row = if wide { 232. } else { 0. };
+                let rows = (count - skip).div_ceil(cols);
+                let last = (count - skip).saturating_sub(1) % cols;
+                let occupied = rows > 0 && 186. + last as f32 * cell > view.width() - 52. - cafe::WIDTH;
+                let bottom = first_row + (rows - usize::from(rows > 0 && !occupied)) as f32 * 338.;
+                let content = (first_row + rows as f32 * 338.).max(bottom + cafe::HEIGHT + 24.);
                 let most = (content - view.height()).max(0.);
                 let spot = |index: usize| -> Rect {
                     if wide && index == 0 {
@@ -5228,7 +5247,7 @@ impl eframe::App for App {
                         Color32::from_rgba_unmultiplied(58, 47, 37, if over { 150 } else { 90 }),
                     );
                 }
-                coffee(ui, under && most > 0.);
+                coffee(ui, bottom - scrolled + cafe::HEIGHT + 24. > view.height() + 0.5);
                 self.covers.retain(|k, _| visible.contains(k));
             });
 

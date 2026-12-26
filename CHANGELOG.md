@@ -1,5 +1,12 @@
 # Changes
 
+## v1.0.8
+
+- The first launch opens maximized. After that, HoverLibrary keeps the window size you choose, even after a PC shutdown.
+- Closing HoverLibrary while it is minimized or in full screen no longer makes the next launch open a small window.
+- Full screen now fills the whole screen from a maximized window too.
+- **Buy me a coffee:** two friends now chat about books at a pixel-art table around the button. Click a speech bubble to pause or resume.
+
 ## v1.0.7
 
 - **I Stopped Here:** double-click or right-click a word and press `S` to highlight the line where you stopped reading.

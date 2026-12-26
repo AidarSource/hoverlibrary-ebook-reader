@@ -56,7 +56,7 @@ On first launch, select an empty folder for your books or open an existing libra
 
 Extract `HoverLibrary-macOS.zip` and move `HoverLibrary.app` to a writable location such as `~/Applications` before opening it. The default build uses an ad hoc signature. macOS may block downloaded builds without Apple notarization.
 
-Select an empty folder or open a copy of your existing HoverLibrary folder. Keep `library.db` and all book folders together. The app stores its library selection, garden and dictionary cache in `~/Library/Application Support/HoverLibrary`.
+Select an empty folder or open a copy of your existing HoverLibrary folder. Keep `library.db` and all book folders together. The app stores its library selection, window size, garden and dictionary cache in `~/Library/Application Support/HoverLibrary`.
 
 The reader keeps the top-right window controls. Use Option+X for the hover dictionary. Control and Command both work for the appearance panel, zoom reset, wheel zoom, Select All and Copy.
 
