@@ -210,7 +210,7 @@ pub(super) const CONVERSATIONS: &[[&str; 4]] = &[
         "I tried a job for a day. It helped.",
     ],
     [
-        "You ask such good questions lately.",
+        "You’ve been asking such good questions.",
         "I’ve been reading How to Know a Person.",
         "Try one on me.",
         "Who taught you to love books?",

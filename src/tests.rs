@@ -7257,6 +7257,86 @@ fn coffee_friends_take_turns_talking_drinking_and_cheering() {
 }
 
 #[test]
+fn folded_coffee_card_fades_out_after_the_pointer_leaves() {
+    let home = tempdir().unwrap();
+    let ctx = Context::default();
+    let mut state = cafe::Cafe::new(home.path());
+    let mut fonts = FontDefinitions::default();
+    for name in ["Medium", "SemiBold", "Strong"] {
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    ctx.set_fonts(fonts);
+    let mut time = 0.;
+    let mut frame = |folded: bool, animate: bool, pointer: Option<Pos2>| {
+        time += 1. / 60.;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 800.))),
+                time: Some(time),
+                focused: true,
+                events: pointer.map(Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    cafe::Coffee {
+                        state: &mut state,
+                        corner: pos2(1140., 776.),
+                        folded,
+                        kazakh_day: false,
+                        animate,
+                        live: true,
+                    }
+                    .ui(ui);
+                });
+            },
+        );
+        let ink = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.width() == 260. && r.blur_width == 0. => Some(r.fill.a()),
+            _ => None,
+        });
+        (ink, out.viewport_output[&ViewportId::ROOT].repaint_delay)
+    };
+    let id = Id::new("coffee");
+    let [cup, away] = [pos2(1120., 756.), pos2(300., 300.)];
+    for animate in [true, false] {
+        assert_eq!(frame(true, animate, Some(away)).0, None);
+        for (place, end) in [(cup, 255), (away, 0)] {
+            let inks: Vec<u8> = (0..30)
+                .map(|n| frame(true, animate, (n == 0).then_some(place)))
+                .map(|(ink, _)| ink.unwrap_or(0))
+                .collect();
+            let steps = inks.iter().filter(|ink| (1..255).contains(*ink)).count();
+            let mut sorted = inks.clone();
+            sorted.sort_unstable();
+            if end == 0 {
+                sorted.reverse();
+            }
+            assert_eq!(inks, sorted, "{animate}");
+            assert_eq!(inks[29], end, "{animate}");
+            assert!(if animate { steps > 8 } else { steps == 0 }, "{inks:?}");
+            assert!(ctx.read_response(id.with(0usize)).is_none());
+        }
+        let wait = Instant::now();
+        while frame(true, animate, None).1 < Duration::from_secs(1) {
+            assert!(wait.elapsed() < Duration::from_secs(30));
+        }
+    }
+    for _ in 0..2 {
+        frame(false, true, None);
+    }
+    let button = ctx.read_response(id).unwrap().rect.center();
+    assert!(button.x < 1000.);
+    for n in 0..30 {
+        frame(false, true, (n == 0).then_some(button));
+    }
+    for _ in 0..30 {
+        assert_eq!(frame(true, true, None).0, None);
+    }
+}
+
+#[test]
 fn delete_question_mentions_kept_passages() {
     use eframe::App as _;
     let home = tempdir().unwrap();

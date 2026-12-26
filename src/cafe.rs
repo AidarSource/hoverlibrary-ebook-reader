@@ -90,8 +90,9 @@ impl Widget for Coffee<'_> {
         };
         let start = end - vec2(width, 68. * unit);
         let center = start + vec2(width / 2., 50. * unit);
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
         let over = live
-            && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| {
+            && pointer.is_some_and(|pos| {
                 ctx.read_response(id)
                     .is_some_and(|r| r.rect.contains(pos) && r.hovered())
             });
@@ -120,6 +121,12 @@ impl Widget for Coffee<'_> {
             if animate { 0.24 } else { 0. },
             emath::easing::cubic_out,
         );
+        let card = ctx.animate_bool_with_time_and_easing(
+            id.with("card"),
+            folded && over && pointer.is_some_and(|pos| area.contains(pos)),
+            if animate { 0.24 } else { 0. },
+            emath::easing::cubic_out,
+        );
         let press = ctx.animate_bool_with_time(
             id.with("press"),
             live && response.is_pointer_button_down_on(),
@@ -135,11 +142,11 @@ impl Widget for Coffee<'_> {
             state.elapsed += (now - time).clamp(0., if animate { 1. } else { 20. }) as f32;
         }
         state.clock = running.then_some((frame, now));
-        if !folded || over {
+        if !folded || card > 0. {
             let mut p = p.clone();
             if folded {
-                p.multiply_opacity(glow);
-                let card = Rect::from_min_max(start - vec2(10., 60.), end + vec2(10., 10.));
+                p.multiply_opacity(card);
+                let back = Rect::from_min_max(start - vec2(10., 60.), end + vec2(10., 10.));
                 p.add(
                     epaint::Shadow {
                         offset: [0, 4],
@@ -147,9 +154,9 @@ impl Widget for Coffee<'_> {
                         spread: 0,
                         color: Color32::from_rgba_unmultiplied(75, 36, 10, 45),
                     }
-                    .as_shape(card, 17),
+                    .as_shape(back, 17),
                 );
-                p.rect_filled(card, 17, WARM);
+                p.rect_filled(back, 17, WARM);
             }
             let (line, typing, duration) = loop {
                 let line = CONVERSATIONS[state.story][state.turn];

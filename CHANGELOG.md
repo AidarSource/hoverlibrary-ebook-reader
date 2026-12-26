@@ -1,5 +1,10 @@
 # Changes
 
+## v1.0.9
+
+- **Buy me a coffee:** the small card above the cup now fades out when the pointer leaves, instead of vanishing at once.
+- One line in the friends’ conversations reads more naturally.
+
 ## v1.0.8
 
 - The first launch opens maximized. After that, HoverLibrary keeps the window size you choose, even after a PC shutdown.
