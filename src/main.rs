@@ -104,9 +104,13 @@ unsafe extern "system" fn caption(
     wparam: WPARAM,
     lparam: LPARAM,
     _: usize,
-    _: usize,
+    hidden: usize,
 ) -> LRESULT {
     unsafe {
+        if message == WM_WINDOWPOSCHANGING && hidden == 1 {
+            let place = &mut *(lparam as *mut WINDOWPOS);
+            place.flags = place.flags & !SWP_SHOWWINDOW | SWP_NOACTIVATE;
+        }
         if message == WM_NCCALCSIZE
             && wparam != 0
             && IsZoomed(hwnd) != 0
@@ -717,7 +721,7 @@ fn main() -> anyhow::Result<()> {
         .with_inner_size(placement.size)
         .with_min_inner_size([560., 440.])
         .with_decorations(cfg!(target_os = "macos"))
-        .with_maximized(placement.mode.ends_with("zoomed"))
+        .with_maximized(!cfg!(windows) && placement.mode.ends_with("zoomed"))
         .with_fullscreen(!cfg!(windows) && placement.mode.starts_with("full"));
     #[cfg(target_os = "macos")]
     {
@@ -748,6 +752,10 @@ fn main() -> anyhow::Result<()> {
                 let _ = WAKE.set(cc.egui_ctx.clone());
                 unsafe {
                     SetPropW(h.hwnd.get() as _, MUTEX, 1usize as _);
+                    SetWindowSubclass(h.hwnd.get() as _, Some(caption), 1, 1);
+                    if placement.mode.ends_with("zoomed") {
+                        ShowWindow(h.hwnd.get() as _, SW_MAXIMIZE);
+                    }
                     SetWindowSubclass(h.hwnd.get() as _, Some(caption), 1, 0);
                     let margins = windows_sys::Win32::UI::Controls::MARGINS {
                         cxLeftWidth: 0,

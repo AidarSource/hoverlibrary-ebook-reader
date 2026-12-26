@@ -1,5 +1,9 @@
 # Changes
 
+## v1.1.0
+
+- The window opens once at launch. Before, a maximized window flashed open and closed first, most visibly when launched from Setup.
+
 ## v1.0.9
 
 - **Buy me a coffee:** the small card above the cup now fades out when the pointer leaves, instead of vanishing at once.

@@ -2174,6 +2174,57 @@ fn window_reopens_the_way_it_was_left_on_every_way_out() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_maximized_launch_keeps_the_window_hidden_until_it_is_painted() {
+    unsafe {
+        let window = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("Static"),
+            ptr::null(),
+            WS_OVERLAPPEDWINDOW,
+            40,
+            40,
+            600,
+            400,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        );
+        assert!(!window.is_null());
+        SetWindowSubclass(window, Some(caption), 1, 1);
+        ShowWindow(window, SW_MAXIMIZE);
+        let state = (IsZoomed(window) != 0, IsWindowVisible(window) != 0);
+        SetWindowSubclass(window, Some(caption), 1, 0);
+        let mut place = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(window, &mut place);
+        DestroyWindow(window);
+        assert_eq!(state, (true, false));
+        let own = place.rcNormalPosition;
+        assert_eq!((own.right - own.left, own.bottom - own.top), (600, 400));
+        for (hidden, flags) in [(1, SWP_NOACTIVATE), (0, SWP_SHOWWINDOW)] {
+            let mut place = WINDOWPOS {
+                flags: SWP_SHOWWINDOW,
+                ..Default::default()
+            };
+            let place_at = ptr::from_mut(&mut place) as isize;
+            caption(
+                ptr::null_mut(),
+                WM_WINDOWPOSCHANGING,
+                0,
+                place_at,
+                1,
+                hidden,
+            );
+            assert_eq!(place.flags, flags);
+        }
+    }
+}
+
 #[test]
 #[ignore = "set HOVERLIBRARY_TRIAL to a build made with --features isolated"]
 fn trial_starts_imports_scrolls_and_restarts() {
@@ -2252,6 +2303,48 @@ fn trial_starts_imports_scrolls_and_restarts() {
             assert_eq!(code, 0);
         }
         return;
+    }
+    #[cfg(windows)]
+    static SHOWN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(vec![]);
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetWinEventHook(
+                first: u32,
+                last: u32,
+                module: HANDLE,
+                call: unsafe extern "system" fn(HANDLE, u32, HWND, i32, i32, u32, u32),
+                process: u32,
+                thread: u32,
+                flags: u32,
+            ) -> HANDLE;
+        }
+        unsafe extern "system" fn shown(
+            _: HANDLE,
+            _: u32,
+            window: HWND,
+            object: i32,
+            _: i32,
+            _: u32,
+            time: u32,
+        ) {
+            let mut title = [0; 64];
+            let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), 64) } as usize;
+            let title = String::from_utf16_lossy(&title[..length]);
+            if object == 0 && title == "HoverLibrary Rust Trial" {
+                SHOWN.lock().unwrap().push(time);
+            }
+        }
+        let (ready, hooked) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let event = EVENT_OBJECT_SHOW;
+            let hook = SetWinEventHook(event, event, ptr::null_mut(), shown, 0, 0, 0);
+            ready.send(!hook.is_null()).unwrap();
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {}
+        });
+        assert!(hooked.recv().unwrap());
     }
     let screens = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
     fs::create_dir_all(&screens).unwrap();
@@ -2717,6 +2810,17 @@ fn trial_starts_imports_scrolls_and_restarts() {
             resume_unwind(error);
         }
         assert!(status.success(), "{phase} {status}");
+        #[cfg(windows)]
+        {
+            let times = std::mem::take(&mut *SHOWN.lock().unwrap());
+            println!("{phase} opened its window at {times:?} ms");
+            let launches = if matches!(phase, "setup" | "shelf") {
+                2
+            } else {
+                1
+            };
+            assert_eq!(times.len(), launches, "{phase} opened its window again");
+        }
         if phase != "setup" {
             let db = Connection::open(library.join("library.db")).unwrap();
             let titles: Vec<String> = db
